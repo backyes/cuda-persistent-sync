@@ -91,3 +91,21 @@ rsi/
   1. **硬件死锁铁律蒸馏**：从全部失败/死锁样本中提炼经验定律写入 `rsi/knowledge/single_gpu_deadlock_laws.json`；
   2. **对抗刑讯用例共进化**：审计当前帕累托冠军的隐含假设（如手写全 SM 软屏障、连续双 `empty_cache`、8 SM 极限压力卡争抢），经纯主模型基线校验合法后动态注入评估器并重评档案库；
   3. **算子策略自适应与回滚**：根据各变异算子带来的真实 $\Delta \text{HV}$（帕累托超体积增量）更新算子配额，若策略退化自动回滚。
+
+---
+
+## 6. v2 架构跃迁：对齐《RSI 学术综述（2026）》的六大系统级升级
+
+对照团队编制的《14_递归自我改进（RSI）学术综述》对 **Meta KernelEvolve（ISCA'26）**、**Sakana AI ShinkaEvolve（ICLR'26）**、**UC Berkeley AdaEvolve / EvoX**、**华为昇腾 CANNBot-RSI**、**Meta PyTorch KernelAgent** 与 **Red Queen Gödel Machine（RQGM）** 的一线实证解剖，我们将本仓库从 v1 升级至 **v2 工程级架构**：
+
+| 升级维度 | 综述来源 | v1 短板 | v2 架构落地实现 |
+| :--- | :--- | :--- | :--- |
+| **1. 四层严格无环依赖契约 + `ComponentRegistry` + Suite Freeze + CAS** | Ch. 8 华为 `CANNBot-RSI` | 控制循环直接硬耦合具体后端与归档类 | 新增零内部依赖 L1 [`rsi/interface/`](../rsi/interface/__init__.py) 与仅消费注册表的 L2 [`EvolutionKernel`](../rsi/evolution/kernel.py)；每个周期执行 `SuiteFreezeSnapshot` 冻结评测集，并由 [`ContentAddressedPromotionStore`](../rsi/components/cas_store.py) 实施哈希原子晋升 |
+| **2. 多岛屿 `AdaEvolve` 三层自适应 $G_t^{(k)}$ + `EvoX` 难度加权策略演化** | Ch. 6 `ShinkaEvolve` / `AdaEvolve` / `EvoX` / `OpenEvolve` | 单池固定探索率 + 外环仅微调 6 个标量权重 | [`MultiIslandAdaEvolveArchive`](../rsi/components/islands.py) 落地 L1 探索强度 $I_t^{(k)}$、L2 全局归一化跨岛 UCB 与动态创岛、L3 全局停滞 System-2 Meta-Guidance 及步石采样；[`MetaEvolver`](../rsi/engine/meta_evolver.py) 以 EvoX 难度加权 $J(S_t \mid D_t)$ 演化并热替换整套 `SearchStrategySpec`（带回滚） |
+| **3. 规范化 PTX / CUDA 指纹零成本前置去重** | Ch. 9 `KernelAgent ptx_fingerprint.py` + Ch. 6.1 消融 | 仅改无关基因产生大量伪多样性候选，浪费评估预算 | [`CanonicalFingerprintDeduplicator`](../rsi/components/dedup.py) 剥离注释与调试指令并稠密重编号 PTX 寄存器/标签（CPU 侧同步规范化 CUDA C++ 与有效语义），评估前零成本拦截等价候选（遵循 ShinkaEvolve 消融结论，省去昂贵 LLM 裁判） |
+| **4. SQLite 关系谱系库 + 三层 `Meta-Scratchpad` + 统一上下文算子** | Ch. 0 `KernelEvolve` + Ch. 4.11 `CommEvolve` + Ch. 6.1 | 单次内存 JSON，无法查兄弟失败、无法跨会话复用，且算子模板割裂 | [`SqliteLineageStore`](../rsi/components/lineage_store.py) 落地关系表 + 递归 CTE 谱系查询 + 兄弟失败避坑 + 跨会话热启动 + `trajectories_rlvr.jsonl`（预留 L3 双速蒸馏接口）；[`CausalEvolutionProposer`](../rsi/engine/proposer.py) 引入 KernelEvolve 风格上下文感知统一算子与两阶段条件检索 |
+| **5. 双见证独立复验 & 反证优先知识精炼厂** | Ch. 8.3 `refinery.md` + Ch. 12.2 演化安全 | 观察一次失败即写入定律，存在自证幻觉与静默腐化 | [`DualWitnessKnowledgeRefinery`](../rsi/components/refinery.py) 强制执行四公理：SHA-256 不可变 `.obs` 出处链、追加账本实时现算状态、`≥2` 独立见证晋升 `established`、以及**反例 `REFUTE` 最高优先级立即吊销** |
+| **6. `RQGM` 参数化红蓝共进化 + 盲测 OOD 回归守门 + `S0–S3` 并发漏斗** | Ch. 11 `RQGM` + Sec. 4.9 + Ch. 0.3 教训 2/4 + Ch. 12.1 | 仅 4 条静态对抗用例；缺少防 78.26% 非单调过峰退化的盲测集 | [`RedTeamAdversarialGenerator`](../rsi/eval/torture_suite.py) 动态演化复合对抗压力用例；新增永不入搜索环的 **Blind OOD 留出套件**守门 CAS 晋升；[`CudaBackend`](../rsi/backends/cuda_backend.py) 明确拆清 S0 零锁卡 PTX 静态筛 → S1 独立 `compute-sanitizer` 零竞态门禁 → S2 低扰动 `%globaltimer` → S3 OOD 回归 |
+
+> **务实裁剪说明（遵循综述 Sec. 4.10）**：本阶段聚焦单卡并发框架发现，刻意**不引入**重型在线权重 RLVR 训练引擎（veRL/AReaL）与高 Token 成本的 LLM-as-a-Novelty-Judge，仅通过 `trajectories_rlvr.jsonl` 预留双速混合 RSI 的慢环接口。
+

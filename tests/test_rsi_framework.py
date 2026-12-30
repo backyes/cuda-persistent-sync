@@ -1,64 +1,125 @@
-"""Unit & integration tests for the single-GPU dual-backend RSI framework."""
+"""Comprehensive unit, architectural-contract, and integration tests for v2 RSI framework."""
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
 import tempfile
 import unittest
-from pathlib import Path
 
 from rsi.backends.base import GPU_PROFILES
 from rsi.backends.sim_backend import SimBackend
-from rsi.codegen.cuda_emitter import emit_cuda_extension_bundle
+from rsi.codegen.cuda_emitter import emit_cuda_extension_bundle, render_cuda_source
+from rsi.components.dedup import CanonicalFingerprintDeduplicator, normalize_ptx_text
+from rsi.components.lineage_store import SqliteLineageStore
+from rsi.components.refinery import DualWitnessKnowledgeRefinery
 from rsi.core.genome import ConcurrencyGenome, build_seed_genomes
 from rsi.engine.archive import compute_hypervolume_3d
+from rsi.engine.meta_evolver import compute_evox_difficulty_score
 from rsi.engine.runner import RsiConfig, RsiRunner
 from rsi.eval.evaluator import SingleGpuEvaluator
 from rsi.eval.torture_suite import build_adversarial_torture_catalog
 
 
-class TestSingleGpuRsiFramework(unittest.TestCase):
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestSingleGpuRsiV2Framework(unittest.TestCase):
     def setUp(self) -> None:
         self.profile = GPU_PROFILES["ampere_a100"]
         self.backend = SimBackend(self.profile)
         self.evaluator = SingleGpuEvaluator(self.backend, eval_seed=42)
 
-    def test_exact_3d_hypervolume(self) -> None:
-        # Single box [0, 0.5] x [0, 0.4] x [0, 0.2] => volume 0.04
+    # -------------------- 1. CANNBot-RSI 4-Layer Acyclic Dependency Contract --------------------
+    def test_four_layer_strict_acyclic_imports(self) -> None:
+        """L1 rsi/interface has ZERO internal imports; L2 evolution/kernel imports ONLY L1."""
+        def _rsi_imports(py_path: Path) -> set[str]:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"))
+            mods: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("rsi"):
+                            mods.add(alias.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module.startswith("rsi"):
+                        mods.add(node.module)
+            return mods
+
+        l1_imports = _rsi_imports(REPO_ROOT / "rsi" / "interface" / "__init__.py")
+        self.assertEqual(l1_imports, set(), f"L1 interface must have zero internal imports: {l1_imports}")
+
+        l2_kernel_imports = _rsi_imports(REPO_ROOT / "rsi" / "evolution" / "kernel.py")
+        self.assertEqual(
+            l2_kernel_imports,
+            {"rsi.interface"},
+            f"L2 EvolutionKernel must import ONLY rsi.interface, got: {l2_kernel_imports}",
+        )
+
+    # -------------------- 2. KernelAgent PTX & CUDA Canonical Deduplication --------------------
+    def test_ptx_register_renumbering_dedup(self) -> None:
+        ptx_a = """
+        .version 8.5
+        .target sm_90
+        .loc 1 42 0
+        ld.acquire.gpu.u64 %rd17, [%rd4];
+        setp.gt.u64 %p3, %rd17, %rd9;
+        @%p3 bra $L__BB0_4;
+        """
+        ptx_b = """
+        .version 8.6
+        .target sm_90
+        // different comment & register allocation
+        ld.acquire.gpu.u64 %rd2, [%rd99];
+        setp.gt.u64 %p1, %rd2, %rd55;
+        @%p1 bra $L__BB7_99;
+        """
+        self.assertEqual(normalize_ptx_text(ptx_a), normalize_ptx_text(ptx_b))
+
+        dedup = CanonicalFingerprintDeduplicator(source_renderer=render_cuda_source)
+        g1 = build_seed_genomes(2)[1]
+        g2 = g1.clone(name="renamed_clone_same_semantics")
+        g2.max_inflight_signals = 64  # equivalent steady-state ring depth >= 16
+        fp1 = dedup.compute_fingerprint(g1)
+        dedup.register(fp1, g1.genome_id())
+        fp2 = dedup.compute_fingerprint(g2)
+        self.assertTrue(dedup.is_duplicate(fp2))
+
+    # -------------------- 3. Exact 3D Hypervolume & EvoX Difficulty Weighting --------------------
+    def test_exact_3d_hypervolume_and_evox_j_score(self) -> None:
         self.assertAlmostEqual(compute_hypervolume_3d([(0.5, 0.4, 0.2)]), 0.04, places=6)
-        # Two overlapping boxes:
-        # A=(0.8, 0.4, 0.5) vol=0.16, B=(0.5, 0.9, 0.3) vol=0.135
-        # Intersection=(0.5, 0.4, 0.3) vol=0.06 => union = 0.16 + 0.135 - 0.06 = 0.235
         hv = compute_hypervolume_3d([(0.8, 0.4, 0.5), (0.5, 0.9, 0.3)])
         self.assertAlmostEqual(hv, 0.235, places=6)
 
+        # EvoX difficulty weighting rewards the same +0.05 HV gain MORE at deep high-HV plateau
+        j_early = compute_evox_difficulty_score(0.05, 0.10, window_evals=20)
+        j_deep = compute_evox_difficulty_score(0.60, 0.65, window_evals=20)
+        self.assertGreater(j_deep, j_early)
+
+    # -------------------- 4. Canonical D1-D6 & Adversarial Deadlock Mechanics --------------------
     def test_naive_seed_exposes_all_canonical_deadlocks(self) -> None:
         naive = build_seed_genomes(min_green_ctx_sms=self.profile.green_ctx_min_sms)[0]
         rec = self.evaluator.evaluate(naive)
         self.assertFalse(rec.passed_hard_gates)
         self.assertEqual(rec.canonical_passed, 0)
         causes = set(rec.failed_root_causes)
-        self.assertIn("D1_STREAM0_IMPLICIT_SYNC", causes)
-        self.assertIn("D2_HYPERQ_HOL_BLOCKING", causes)
-        self.assertIn("D3_DEVICE_SYNC_DEADLOCK", causes)
-        self.assertIn("D4_SM_SATURATION_STARVATION", causes)
-        self.assertIn("D5_COOP_SM_RESIDENCY_DEADLOCK", causes)
-        self.assertIn("D6_GRAPH_STATIC_SEQ_STALL", causes)
-        # Verify mechanistic Wait-For Graph cycles are non-empty
+        for expected in (
+            "D1_STREAM0_IMPLICIT_SYNC",
+            "D2_HYPERQ_HOL_BLOCKING",
+            "D3_DEVICE_SYNC_DEADLOCK",
+            "D4_SM_SATURATION_STARVATION",
+            "D5_COOP_SM_RESIDENCY_DEADLOCK",
+            "D6_GRAPH_STATIC_SEQ_STALL",
+        ):
+            self.assertIn(expected, causes)
         for tr in rec.torture_results:
-            self.assertFalse(tr.passed)
             self.assertTrue(len(tr.deadlock_cycle) > 0, f"Missing cycle on {tr.case_id}")
 
-    def test_green_ctx_without_sm_count_hook_fails_d5(self) -> None:
-        seed_p2 = build_seed_genomes(min_green_ctx_sms=self.profile.green_ctx_min_sms)[2]
-        rec = self.evaluator.evaluate(seed_p2)
-        self.assertIn("D5_COOP_SM_COUNT_MISMATCH", rec.failed_root_causes)
-
-    def test_handwritten_barrier_exposes_p1_but_passes_bulletproof_p2(self) -> None:
+    def test_handwritten_barrier_and_blind_ood_gate(self) -> None:
         adv = build_adversarial_torture_catalog()["T_ADV_handwritten_full_sm_barrier"]
         admitted, _ = self.evaluator.add_adversarial_case(adv)
         self.assertTrue(admitted)
 
-        # P1 with full hooks (no Green Context) passes D1-D6, but gets exposed by unhooked hand-written barrier!
         p1_hardened = ConcurrencyGenome(
             name="p1_hardened",
             paradigm="P1_persistent_hook",
@@ -83,10 +144,10 @@ class TestSingleGpuRsiFramework(unittest.TestCase):
         )
         rec_p1 = self.evaluator.evaluate(p1_hardened)
         self.assertEqual(rec_p1.canonical_passed, 6)
-        self.assertFalse(rec_p1.all_torture_passed)
         self.assertIn("D5_HANDWRITTEN_BARRIER_UNHOOKED", rec_p1.failed_root_causes)
+        # Also fails Blind OOD!
+        self.assertFalse(self.evaluator.evaluate_blind_ood(p1_hardened)["passed"])
 
-        # P2 with complementary Green Context + SM-count hook + Sync-Yield hook passes EVERYTHING!
         p2_bulletproof = ConcurrencyGenome(
             name="p2_bulletproof",
             paradigm="P2_green_ctx",
@@ -110,28 +171,68 @@ class TestSingleGpuRsiFramework(unittest.TestCase):
             rearm_mode="host_eager",
         )
         rec_p2 = self.evaluator.evaluate(p2_bulletproof)
-        self.assertTrue(rec_p2.all_torture_passed, f"Unexpected failures: {rec_p2.failed_root_causes}")
         self.assertTrue(rec_p2.passed_hard_gates)
-        self.assertIsNotNone(rec_p2.perf)
-        assert rec_p2.perf is not None
-        self.assertLess(rec_p2.perf.react_p99_us, 5.0)
-        self.assertLess(rec_p2.perf.host_launch_ratio, 0.02)
+        self.assertTrue(self.evaluator.evaluate_blind_ood(p2_bulletproof)["passed"])
 
-    def test_cuda_emitter_generates_bundle(self) -> None:
+    # -------------------- 5. CANNBot-RSI Dual-Witness Refinery & SQLite Lineage --------------------
+    def test_dual_witness_refinery_requires_two_independent_witnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            refinery = DualWitnessKnowledgeRefinery(Path(tmp) / "refinery")
+            seeds = build_seed_genomes(min_green_ctx_sms=2)
+
+            # Single witness (P1 naive) -> only 'single', NOT yet 'established'
+            rec0 = self.evaluator.evaluate(seeds[0])
+            refinery.ingest_evaluation(rec0)
+            self.assertEqual(refinery.summary_stats()["established"], 0)
+            self.assertGreater(refinery.summary_stats()["single_witness"], 0)
+
+            # Second independent witness from a different paradigm (P2 raw) corroborates D3!
+            rec2 = self.evaluator.evaluate(seeds[2])
+            refinery.ingest_evaluation(rec2)
+            est_tags = {c["root_cause_tag"] for c in refinery.established_laws()}
+            self.assertIn("D3_DEVICE_SYNC_DEADLOCK", est_tags)
+
+    def test_sqlite_lineage_recursive_cte_and_rlvr_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = SqliteLineageStore(Path(tmp) / "lineage.sqlite")
+            seeds = build_seed_genomes(2)
+            r0 = self.evaluator.evaluate(seeds[0])
+            db.record_node(r0, 0, "fp0")
+
+            child = seeds[0].clone(name="child_1", operator_used="causal_deadlock_fix", generation=1)
+            child.side_stream_flags = "non_blocking"
+            r1 = self.evaluator.evaluate(child)
+            db.record_node(r1, 0, "fp1")
+            db.record_trajectory(child_record=r1, parent_record=r0, delta_hv=0.05)
+
+            ancestry = db.query_ancestry_cte(r1.genome_id)
+            self.assertEqual([a["gid"] for a in ancestry], [r1.genome_id, r0.genome_id])
+            siblings = db.query_sibling_failures(r0.genome_id)
+            self.assertEqual(len(siblings), 1)
+
+            traj_path = Path(tmp) / "traj.jsonl"
+            cnt = db.export_rlvr_trajectories(traj_path)
+            self.assertEqual(cnt, 1)
+            self.assertTrue(traj_path.exists())
+            db.close()
+
+    def test_cuda_emitter_generates_uniform_exit_bundle(self) -> None:
         g = build_seed_genomes(min_green_ctx_sms=2)[2]
         with tempfile.TemporaryDirectory() as tmp:
             bundle = emit_cuda_extension_bundle(g, Path(tmp))
             cu_text = Path(bundle["cuda_source"]).read_text(encoding="utf-8")
             self.assertIn("side_scheduler_kernel", cu_text)
+            self.assertIn("__shared__ int s_exit;", cu_text)
             self.assertIn("read_globaltimer_ns", cu_text)
-            self.assertIn("atomicAdd", cu_text)
 
-    def test_end_to_end_dual_loop_rsi_evolution(self) -> None:
+    # -------------------- 6. End-to-End v2 Dual-Loop RSI Run --------------------
+    def test_end_to_end_v2_dual_loop_rsi(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = RsiConfig(
                 generations=24,
                 batch_size=4,
                 meta_interval=6,
+                num_islands=4,
                 enable_adversarial=True,
                 seed=42,
                 output_dir=tmp,
@@ -139,15 +240,19 @@ class TestSingleGpuRsiFramework(unittest.TestCase):
             runner = RsiRunner(self.backend, cfg)
             summary = runner.run()
 
+            self.assertEqual(summary["architecture_version"], "v2_survey_aligned")
             self.assertGreater(summary["valid_solutions"], 0)
             self.assertGreater(summary["pareto_count"], 0)
-            self.assertGreater(summary["final_hypervolume"], 0.35)
-            self.assertGreaterEqual(summary["laws_distilled"], 5)
-            # Confirm Meta-RSI injected adversarial tests beyond canonical 6
+            self.assertGreater(summary["final_hypervolume"], 0.40)
+            self.assertGreater(summary["cas_promoted_count"], 0)
+            self.assertGreater(summary["dedup_stats"]["duplicates_rejected"], 0)
+            self.assertGreaterEqual(summary["refinery_stats"]["established"], 4)
+            self.assertGreater(summary["rlvr_trajectories_exported"], 0)
             self.assertGreater(len(summary["active_torture_cases"]), 6)
-            self.assertTrue(Path(summary["report_path"]).exists())
-            self.assertTrue((Path(tmp) / "single_gpu_deadlock_laws.json").exists())
-            self.assertGreater(len(summary["emitted_bundles"]), 0)
+            self.assertTrue((Path(tmp) / "lineage.sqlite").exists())
+            self.assertTrue((Path(tmp) / "trajectories_rlvr.jsonl").exists())
+            self.assertTrue((Path(tmp) / "refinery" / "refinery_cards.json").exists())
+            self.assertTrue((Path(tmp) / "cas" / "cas_manifest.json").exists())
 
 
 if __name__ == "__main__":

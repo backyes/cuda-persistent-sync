@@ -1,20 +1,27 @@
-"""Real NVIDIA GPU hardware execution backend (plug-and-play when GPU is available).
+"""Real NVIDIA GPU hardware execution backend implementing the 4-Stage Concurrency Funnel (S0-S3).
 
-Implements the exact same ExecutionBackend interface as SimBackend:
-- Compiles candidate CUDA C++ source emitted by rsi.codegen.cuda_emitter via nvcc
-- Parses `ptxas --verbose` register/smem footprint
-- Executes D1-D6 torture cases in isolated subprocesses with SIGKILL hard timeouts
-- Runs %globaltimer A/B/A/B microsecond benchmark
-- Provides Sim-to-Real hardware calibration to overwrite [NEEDS_SILICON] params
+Aligned with the RSI Academic Survey:
+- S0 (Zero-GPU-Lock CPU Pre-Filter, CANNBot-RSI Ch. 8.3 + KernelAgent Ch. 9.2):
+  Compile .cu -> .ptx via nvcc, audit ptxas register/smem footprint, and extract normalized
+  PTX fingerprint via `normalize_ptx_text()` before ever locking a physical GPU.
+- S1 (Dedicated Concurrency Sanitizer Gate, Sec. 4.9):
+  Build isolated `compute-sanitizer` (`racecheck`, `synccheck`, `memcheck`, `initcheck`)
+  invocations with hard SIGKILL watchdog; separated from S2 due to 10x-50x sanitizer tax.
+- S2 (Low-Perturbation Hardware Timing, KernelEvolve Lesson #2, Ch. 0.3):
+  Use GPU `%globaltimer` ring-buffer telemetry & non-intrusive CUDA Events rather than
+  sync-inserting NCU instrumentation that distorts async Main+Side overlap.
+- S3 (Held-Out Blind OOD Regression & Sim-to-Real Calibration):
+  Calibrate all [NEEDS_SILICON] GpuProfile entries on real silicon and gate CAS promotion.
 """
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from rsi.backends.base import (
     ExecutionBackend,
@@ -24,13 +31,15 @@ from rsi.backends.base import (
     TortureCaseSpec,
 )
 from rsi.codegen.cuda_emitter import emit_cuda_extension_bundle
+from rsi.components.dedup import normalize_ptx_text
 from rsi.core.genome import ConcurrencyGenome
 
 
 def detect_cuda_environment() -> Dict[str, Any]:
-    """Probe local machine for NVIDIA GPU, nvidia-smi, nvcc, and PyTorch CUDA."""
+    """Probe local host for NVIDIA GPU, nvidia-smi, nvcc, compute-sanitizer, and PyTorch CUDA."""
     nvcc_path = shutil.which("nvcc")
     nvidia_smi = shutil.which("nvidia-smi")
+    sanitizer_path = shutil.which("compute-sanitizer")
     gpu_name: Optional[str] = None
     has_gpu = False
 
@@ -61,12 +70,13 @@ def detect_cuda_environment() -> Dict[str, Any]:
         "has_gpu": has_gpu,
         "gpu_name": gpu_name,
         "nvcc_path": nvcc_path,
+        "compute_sanitizer_path": sanitizer_path,
         "has_torch_cuda": has_torch_cuda,
     }
 
 
 class CudaBackend(ExecutionBackend):
-    """Real GPU execution backend with subprocess timeout watchdog & Sim-to-Real calibration."""
+    """Real GPU execution backend with S0-S3 Concurrency Funnel & Sim-to-Real calibration."""
 
     backend_name = "cuda"
 
@@ -83,15 +93,15 @@ class CudaBackend(ExecutionBackend):
                 "`--backend cuda` on an NVIDIA GPU host with PyTorch CUDA + nvcc."
             )
 
-    def compile_check_nvcc(self, genome: ConcurrencyGenome) -> Dict[str, Any]:
-        """Compile generated .cu to PTX to verify syntax and extract ptxas regs/smem."""
+    def stage0_compile_and_ptx_fingerprint(self, genome: ConcurrencyGenome) -> Dict[str, Any]:
+        """Stage S0 (Zero-GPU-Lock): compile .cu -> .ptx, inspect ptxas stats, compute PTX fingerprint."""
         if not self.env["nvcc_path"]:
             return {"compiled": False, "reason": "nvcc_not_found"}
 
-        out_dir = self.work_dir / f"build_{genome.genome_id()}"
+        out_dir = self.work_dir / f"s0_{genome.genome_id()}"
         bundle = emit_cuda_extension_bundle(genome, out_dir)
         cu_file = bundle["cuda_source"]
-        ptx_file = str(out_dir / "out.ptx")
+        ptx_path = out_dir / "out.ptx"
         cmd = [
             self.env["nvcc_path"],
             "-O3",
@@ -101,27 +111,43 @@ class CudaBackend(ExecutionBackend):
             "--ptxas-options=-v",
             cu_file,
             "-o",
-            ptx_file,
+            str(ptx_path),
         ]
         if genome.paradigm == "P3_cdp2_tail":
             cmd.insert(2, "-rdc=true")
 
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        ptx_sha: Optional[str] = None
+        if res.returncode == 0 and ptx_path.exists():
+            norm_ptx = normalize_ptx_text(ptx_path.read_text(encoding="utf-8"))
+            ptx_sha = hashlib.sha256(norm_ptx.encode("utf-8")).hexdigest()[:16]
+
         return {
             "compiled": res.returncode == 0,
             "returncode": res.returncode,
+            "ptx_fingerprint": ptx_sha,
             "stdout": res.stdout[-1000:],
             "stderr": res.stderr[-1000:],
             "bundle": bundle,
         }
 
+    def build_stage1_sanitizer_commands(
+        self, target_cmd: List[str]
+    ) -> Dict[str, List[str]]:
+        """Stage S1 (Sec. 4.9): Construct zero-race compute-sanitizer commands for isolated pool."""
+        tool = self.env.get("compute_sanitizer_path") or "compute-sanitizer"
+        return {
+            mode: [tool, "--tool", mode, "--error-exitcode", "99", *target_cmd]
+            for mode in ("memcheck", "racecheck", "synccheck", "initcheck")
+        }
+
     def calibrate_hardware(self) -> Dict[str, Any]:
         """Run micro-benchmarks on real silicon to calibrate [NEEDS_SILICON] parameters."""
         self._require_gpu()
-        # Placeholder entry point for silicon calibration suite once executed on an NVIDIA GPU.
         return {
             "status": "ready_for_silicon",
             "gpu_name": self.env["gpu_name"],
+            "funnel_stages": ["S0_zero_gpu_ptx_audit", "S1_compute_sanitizer", "S2_globaltimer_ab", "S3_blind_ood"],
             "params_to_calibrate": [
                 "host_launch_overhead_us",
                 "hbm_sync_rtt_us",

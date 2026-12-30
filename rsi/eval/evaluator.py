@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+import hashlib
+import json
+
 from rsi.backends.base import (
     ExecutionBackend,
     PerfReport,
@@ -14,7 +17,8 @@ from rsi.backends.base import (
 )
 from rsi.core.genome import ConcurrencyGenome
 from rsi.eval.static_audit import run_static_audit
-from rsi.eval.torture_suite import build_canonical_torture_suite
+from rsi.eval.torture_suite import build_blind_ood_suite, build_canonical_torture_suite
+from rsi.interface import EvaluatorProtocol, SuiteFreezeSnapshot
 
 
 @dataclass
@@ -84,8 +88,8 @@ def compute_objectives(
     return (round(f_lat, 5), round(f_main, 5), round(f_res, 5))
 
 
-class SingleGpuEvaluator:
-    """Immutable evaluator enforcing Tier 0 audit, Tier 1 D1-D6+Adversarial torture, and Tier 2 perf."""
+class SingleGpuEvaluator(EvaluatorProtocol):
+    """Immutable evaluator enforcing Tier 0 audit, Tier 1 D1-D6+Adversarial torture, Tier 2 perf, and Blind OOD."""
 
     def __init__(
         self,
@@ -99,10 +103,41 @@ class SingleGpuEvaluator:
         self.eval_seed = eval_seed
         self.canonical_suite: List[TortureCaseSpec] = build_canonical_torture_suite()
         self.adversarial_suite: List[TortureCaseSpec] = []
+        self.blind_ood_suite: List[TortureCaseSpec] = build_blind_ood_suite()
         self.meta_epoch: int = 0
 
     def active_torture_suite(self) -> List[TortureCaseSpec]:
         return list(self.canonical_suite) + list(self.adversarial_suite)
+
+    def active_case_ids(self) -> List[str]:
+        return [c.case_id for c in self.active_torture_suite()]
+
+    def freeze_suite(self) -> SuiteFreezeSnapshot:
+        """RQGM / CANNBot-RSI Suite Freeze: return immutable snapshot hash of active cases."""
+        cids = tuple(self.active_case_ids())
+        raw = json.dumps({"epoch": self.meta_epoch, "cases": list(cids)}, sort_keys=True)
+        shash = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+        return SuiteFreezeSnapshot(
+            suite_epoch=self.meta_epoch,
+            case_ids=cids,
+            suite_hash=shash,
+        )
+
+    def evaluate_blind_ood(self, genome: ConcurrencyGenome) -> Dict[str, Any]:
+        """Run Held-Out Blind OOD validation suite (never exposed to inner-loop search)."""
+        results = [self.backend.run_torture_case(genome, c) for c in self.blind_ood_suite]
+        passed_cnt = sum(1 for r in results if r.passed)
+        failed = [
+            {"case_id": r.case_id, "cause": r.root_cause_tag, "details": r.details}
+            for r in results
+            if not r.passed
+        ]
+        return {
+            "passed": passed_cnt == len(results),
+            "passed_count": passed_cnt,
+            "total": len(results),
+            "failed_cases": failed,
+        }
 
     def add_adversarial_case(self, case: TortureCaseSpec) -> Tuple[bool, str]:
         """Guardrail-checked injection of a Meta-RSI adversarial test case.

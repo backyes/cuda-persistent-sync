@@ -1,301 +1,288 @@
-"""Outer-loop Meta-RSI: Hardware invariant distillation, adversarial test co-evolution, and policy evolution."""
+"""Outer-loop Meta-RSI v2: EvoX Strategy Meta-Evolution + ShinkaEvolve Meta-Scratchpad + RQGM Red Team.
+
+Upgrades from RSI Academic Survey:
+- UC Berkeley EvoX (arXiv:2602.23413, Ch. 6.2):
+  * Evaluates SearchStrategySpec via difficulty-weighted progress
+    J(S_t | D_t) = ((s_end - s_start) * log(1 + s_start)) / sqrt(W)
+    to reward hard deep-plateau breakthroughs over early low-hanging gains.
+  * Evolves & hot-swaps SearchStrategySpec conditioned on population descriptors, with rollback.
+- Sakana AI ShinkaEvolve (ICLR 2026, Ch. 6.1):
+  * Synthesizes 3-layer Online Meta-Scratchpad (Individual Summaries -> Global Insights
+    -> Actionable Implementation Recommendations) to diffuse winning patterns across islands.
+- Red Queen Gödel Machine (RQGM, Ch. 11 Case 6):
+  * Drives parametric RedTeamAdversarialGenerator against Blue Pareto champions with
+    epoch-level Suite Freeze and pure-main baseline guardrails.
+- Huawei CANNBot-RSI (Ch. 8.3):
+  * Delegates hardware law promotion to DualWitnessKnowledgeRefinery (no self-certification).
+"""
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import asdict, dataclass, field
-import json
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass, field, replace
+import math
+import random
+from typing import Any, Dict, List, Optional
 
-from rsi.engine.archive import ParetoMapElitesArchive
-from rsi.engine.proposer import CausalEvolutionProposer, OPERATOR_NAMES
+from rsi.components.islands import MultiIslandAdaEvolveArchive
+from rsi.engine.proposer import CausalEvolutionProposer
 from rsi.eval.evaluator import SingleGpuEvaluator
-from rsi.eval.torture_suite import build_adversarial_torture_catalog
+from rsi.eval.torture_suite import RedTeamAdversarialGenerator
+from rsi.interface import (
+    KnowledgeRefineryProtocol,
+    MetaScratchpad,
+    SearchStrategySpec,
+)
 
 
-# Human-readable causal explanation templates for distilled hardware laws
-LAW_DESCRIPTIONS: Dict[str, Tuple[str, str]] = {
-    "D1_STREAM0_IMPLICIT_SYNC": (
-        "Side stream MUST use cudaStreamNonBlocking (or redirect Main off legacy stream 0) "
-        "to avoid CUDA Legacy Default Stream implicit global barrier deadlocks.",
-        "CUDA_SPEC",
-    ),
-    "D2_HYPERQ_HOL_BLOCKING": (
-        "Under CUDA_DEVICE_MAX_CONNECTIONS=1, sharing a single HW queue with a parked "
-        "WaitValue or unconfirmed/re-entering side launch causes HoL deadlock; require "
-        "startup ready_handshake or Green Context dedicated hardware engine queues.",
-        "CUDA_SPEC+NEEDS_SILICON",
-    ),
-    "D3_DEVICE_SYNC_DEADLOCK": (
-        "Any long-lived GPU side loop blocks cudaDeviceSynchronize()/cudaFree() unless "
-        "paired with a sync_yield_hook (mapped stop_flag drain) or bounded idle_exit_us.",
-        "CUDA_SPEC+NEEDS_SILICON",
-    ),
-    "D3_REARM_RACE_DEADLOCK": (
-        "Eager re-arm after sync_yield_hook MUST wait for startup ready_handshake to "
-        "prevent back-to-back empty_cache() races.",
-        "CUDA_SPEC",
-    ),
-    "D4_SM_SATURATION_STARVATION": (
-        "When Main saturates 100% of SMs with bidirectional HBM wait, non-resident or "
-        "SM-releasing paradigms (P3/P4/P5) starve unless isolated via complementary Green Contexts.",
-        "CUDA_SPEC",
-    ),
-    "D5_COOP_SM_COUNT_MISMATCH": (
-        "Complementary Green Contexts MUST virtualize cudaGetDeviceProperties / "
-        "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT) via sm_count_hook; otherwise full-SM "
-        "cooperative launches fail with cudaErrorCooperativeLaunchTooLarge.",
-        "CUDA_SPEC",
-    ),
-    "D5_COOP_SM_RESIDENCY_DEADLOCK": (
-        "A 1-thread resident CTA on SM[0] prevents full-SM cooperative kernels from "
-        "co-residing unless intercepted by coop_yield_hook or partitioned via Green Contexts.",
-        "CUDA_SPEC",
-    ),
-    "D5_HANDWRITTEN_BARRIER_UNHOOKED": (
-        "Ordinary full-SM software-barrier kernels bypass cudaLaunchCooperativeKernel hooks; "
-        "only complementary Green Context + sm_count_hook (or bounded idle_exit_us) guarantees immunity.",
-        "CUDA_SPEC",
-    ),
-    "D6_GRAPH_STATIC_SEQ_STALL": (
-        "CUDA Graph replay repeats static captured parameters; HBM doorbell sequence IDs "
-        "MUST be incremented dynamically on GPU via atomicAdd (kernel_1t_gpu_atomic_seq).",
-        "CUDA_SPEC",
-    ),
-    "D6_GRAPH_DORMANT_NO_WAKEUP": (
-        "During pure CUDA Graph replay, Host lazy re-arm code does not execute; an "
-        "auto-exited side worker deadlocks replay unless kept resident or woken on GPU.",
-        "CUDA_SPEC",
-    ),
-}
+def compute_evox_difficulty_score(
+    hv_start: float, hv_end: float, window_evals: int
+) -> float:
+    """EvoX difficulty-weighted strategy reward J(S_t | D_t) = (ds * log(1 + s_start)) / sqrt(W)."""
+    ds = hv_end - hv_start
+    w = max(1, window_evals)
+    # Use log(1 + 5*s_start) + 0.1 so initial bootstrap (s_start=0) still gets non-zero gradient,
+    # while high-score deep plateaus receive strong difficulty amplification!
+    difficulty_weight = math.log(1.0 + 5.0 * max(0.0, hv_start)) + 0.15
+    return round((ds * difficulty_weight) / math.sqrt(float(w)), 6)
 
 
 @dataclass
 class MetaEpochSummary:
     epoch: int
     generation: int
-    laws_distilled: int
+    established_laws: int
+    revoked_laws: int
+    strategy_id: str
+    evox_j_score: float
+    policy_action: str
     adversarial_injected: Optional[str] = None
     adversarial_impact: Dict[str, int] = field(default_factory=dict)
-    policy_action: str = "update"
     hypervolume_before: float = 0.0
     hypervolume_after: float = 0.0
-    operator_weights: Dict[str, float] = field(default_factory=dict)
+    scratchpad_insights: int = 0
+    population_snapshot: Dict[str, Any] = field(default_factory=dict)
 
 
 class MetaEvolver:
-    """Outer Meta-RSI controller upgrading invariants, adversarial tests, and operator policy."""
+    """v2 Outer Meta-RSI controller integrating EvoX, ShinkaEvolve Meta-Scratchpad, and RQGM."""
 
-    def __init__(self, knowledge_path: Optional[Path] = None):
-        self.knowledge_path = knowledge_path
-        self.distilled_laws: List[Dict[str, Any]] = []
-        self.adversarial_catalog = build_adversarial_torture_catalog()
+    def __init__(self, *, seed: int = 314) -> None:
+        self.rng = random.Random(seed)
+        self.red_team = RedTeamAdversarialGenerator(seed=seed + 77)
         self.epoch_count: int = 0
         self.epoch_logs: List[MetaEpochSummary] = []
+        self.latest_scratchpad: Optional[MetaScratchpad] = None
 
-        # Operator credit tracking since last Meta epoch
-        self._op_calls: Counter[str] = Counter()
-        self._op_hv_gain: Dict[str, float] = {op: 0.0 for op in OPERATOR_NAMES}
-        self._op_progress_gain: Dict[str, float] = {op: 0.0 for op in OPERATOR_NAMES}
-
-        # Policy rollback state (tracked per evaluator test-suite epoch)
-        self._best_policy_weights: Optional[Dict[str, float]] = None
-        self._best_hv_in_suite_epoch: float = -1.0
-        self._stagnant_epochs: int = 0
+        # EvoX strategy evolution & rollback state
+        self.active_strategy: SearchStrategySpec = SearchStrategySpec()
+        self._best_strategy: SearchStrategySpec = self.active_strategy
+        self._best_j_score: float = -1e9
+        self._epoch_hv_start: float = 0.0
+        self._epoch_evals: int = 0
         self._last_suite_epoch: int = 0
+        self._stagnant_meta_epochs: int = 0
+        self._strategy_version: int = 0
 
-    def record_inner_step(
-        self, operator: str, delta_hv: float, improved_archive: bool
-    ) -> None:
-        if operator not in self._op_hv_gain:
-            return
-        self._op_calls[operator] += 1
-        self._op_hv_gain[operator] += max(0.0, delta_hv)
-        if improved_archive:
-            self._op_progress_gain[operator] += 1.0
+    def record_eval(self) -> None:
+        self._epoch_evals += 1
 
-    def distill_hardware_laws(
-        self, archive: ParetoMapElitesArchive
-    ) -> List[Dict[str, Any]]:
-        """Extract verified empirical deadlock laws from all failure traces in the archive."""
-        cause_counts: Counter[str] = Counter()
-        sample_cycles: Dict[str, List[str]] = {}
-        sample_genomes: Dict[str, str] = {}
-
-        for rec in archive.all_records():
-            for tres in rec.torture_results:
-                if not tres.passed and tres.root_cause_tag:
-                    tag = tres.root_cause_tag
-                    cause_counts[tag] += 1
-                    if tag not in sample_cycles and tres.deadlock_cycle:
-                        sample_cycles[tag] = tres.deadlock_cycle
-                        sample_genomes[tag] = rec.genome_id
-
-        laws: List[Dict[str, Any]] = []
-        for tag, count in cause_counts.most_common():
-            desc, provenance = LAW_DESCRIPTIONS.get(
-                tag, (f"Observed recurring failure cause {tag}.", "EMPIRICAL")
-            )
-            laws.append(
-                {
-                    "root_cause_tag": tag,
-                    "observed_failures": count,
-                    "provenance": provenance,
-                    "law": desc,
-                    "evidence_genome_id": sample_genomes.get(tag, ""),
-                    "sample_deadlock_cycle": sample_cycles.get(tag, []),
-                }
-            )
-
-        self.distilled_laws = laws
-        if self.knowledge_path is not None:
-            self.knowledge_path.parent.mkdir(parents=True, exist_ok=True)
-            self.knowledge_path.write_text(
-                json.dumps({"single_gpu_deadlock_laws": laws}, indent=2),
-                encoding="utf-8",
-            )
-        return laws
-
-    def select_adversarial_case(
-        self, archive: ParetoMapElitesArchive, evaluator: SingleGpuEvaluator
-    ) -> Optional[str]:
-        """Audit current Pareto champions to identify the sharpest untested vulnerability."""
+    def synthesize_meta_scratchpad(
+        self,
+        archive: MultiIslandAdaEvolveArchive,
+        refinery: KnowledgeRefineryProtocol,
+    ) -> MetaScratchpad:
+        """Build ShinkaEvolve 3-layer Online Meta-Scratchpad for cross-island knowledge diffusion."""
         front = archive.pareto_front()
-        if not front:
-            return None
+        established = refinery.established_laws()
 
-        active_ids = {c.case_id for c in evaluator.active_torture_suite()}
+        # Layer 1: Individual Program Summaries (top Pareto champions)
+        ind_summaries: List[str] = []
+        for rec in front[:4]:
+            g = rec.genome
+            p = rec.perf
+            lat = f"{p.react_p99_us:.2f}us" if p else "n/a"
+            slow = f"{p.main_slowdown_p99_pct:.2f}%" if p else "n/a"
+            ind_summaries.append(
+                f"{rec.genome_id} ({g.paradigm}, thr={g.side_threads}, sm_part={g.sm_partition_mode}, "
+                f"wait={g.hbm_wait_mode}, backoff={g.poll_backoff_ns}ns) -> reactP99={lat}, slowP99={slow}"
+            )
 
-        # Priority 1: If any champion relies on coop_yield_hook (no Green Context), attack with hand-written barrier!
-        if "T_ADV_handwritten_full_sm_barrier" not in active_ids:
-            if any(
-                r.genome.sm_partition_mode != "green_ctx_complementary"
-                for r in front
-            ):
-                return "T_ADV_handwritten_full_sm_barrier"
+        # Layer 2: Global Insights across islands
+        desc = archive.population_descriptor()
+        global_insights: List[str] = [
+            f"Valid paradigm mix across {desc['num_islands']} islands: {desc['valid_paradigm_distribution']}",
+            f"Dual-witness established deadlock laws: {len(established)} (revoked={refinery.summary_stats()['revoked']}).",
+        ]
+        if front:
+            common_sig = {r.genome.hbm_signal_mode for r in front}
+            common_wait = {r.genome.hbm_wait_mode for r in front}
+            global_insights.append(
+                f"Pareto convergence: signal_modes={sorted(common_sig)}, wait_modes={sorted(common_wait)}."
+            )
 
-        # Priority 2: If any champion uses sync_yield_hook, attack with back-to-back empty_cache storm!
-        if "T_ADV_double_empty_cache" not in active_ids:
-            if any(r.genome.sync_yield_hook for r in front):
-                return "T_ADV_double_empty_cache"
+        # Layer 3: Actionable Implementation Recommendations
+        recs: List[str] = [law["recommended_action"] for law in established[:4]]
+        if desc["system2_triggers"] > 0:
+            recs.append(
+                "Global plateau detected; prioritize cross-paradigm hybrids (P4/P5 + GreenCtx) and hook pruning."
+            )
 
-        # Priority 3: Compound Stream0 + MAX_CONNECTIONS=1 + CUDA Graph + Sync stress!
-        if "T_ADV_stream0_plus_max_conn_1_graph" not in active_ids:
-            return "T_ADV_stream0_plus_max_conn_1_graph"
+        pad = MetaScratchpad(
+            epoch=self.epoch_count,
+            individual_summaries=tuple(ind_summaries),
+            global_insights=tuple(global_insights),
+            implementation_recommendations=tuple(recs),
+        )
+        self.latest_scratchpad = pad
+        return pad
 
-        # Priority 4: Small 8-SM stress GPU extreme contention!
-        if "T_ADV_small_gpu_8sm_stress" not in active_ids:
-            return "T_ADV_small_gpu_8sm_stress"
+    def evolve_search_strategy(
+        self,
+        *,
+        archive: MultiIslandAdaEvolveArchive,
+        proposer: CausalEvolutionProposer,
+        current_hv: float,
+        suite_epoch: int,
+        dedup_reject_rate: float,
+    ) -> tuple[str, float]:
+        """EvoX-style SearchStrategySpec meta-evolution with difficulty-weighted J(S|D) & rollback."""
+        j_score = compute_evox_difficulty_score(
+            self._epoch_hv_start, current_hv, max(1, self._epoch_evals)
+        )
 
-        return None
-
-    def evolve_operator_policy(
-        self, proposer: CausalEvolutionProposer, current_hv: float, suite_epoch: int
-    ) -> str:
-        """Update proposer operator probabilities by measured HV/progress gain with rollback."""
-        # Reset rollback baseline whenever the test suite itself grew harder
+        # Reset baseline when RQGM suite changed
         if suite_epoch != self._last_suite_epoch:
             self._last_suite_epoch = suite_epoch
-            self._best_hv_in_suite_epoch = current_hv
-            self._best_policy_weights = dict(proposer.operator_weights)
-            self._stagnant_epochs = 0
-            self._reset_counters()
-            return "reset_for_new_adversarial_suite"
+            self._best_strategy = self.active_strategy
+            self._best_j_score = j_score
+            self._stagnant_meta_epochs = 0
+            return "reset_baseline_new_suite", j_score
 
-        action = "update"
-        if current_hv > self._best_hv_in_suite_epoch + 1e-5:
-            self._best_hv_in_suite_epoch = current_hv
-            self._best_policy_weights = dict(proposer.operator_weights)
-            self._stagnant_epochs = 0
+        if j_score > self._best_j_score:
+            self._best_j_score = j_score
+            self._best_strategy = self.active_strategy
+
+        if current_hv <= self._epoch_hv_start + 1e-5:
+            self._stagnant_meta_epochs += 1
         else:
-            self._stagnant_epochs += 1
+            self._stagnant_meta_epochs = 0
 
-        if self._stagnant_epochs >= 2 and self._best_policy_weights is not None:
-            # Roll back policy and boost exploratory escape slightly
-            proposer.operator_weights = dict(self._best_policy_weights)
-            proposer.operator_weights["exploratory_mutation"] = min(
-                0.22, proposer.operator_weights.get("exploratory_mutation", 0.08) + 0.05
+        cur = self.active_strategy
+        self._strategy_version += 1
+
+        if self._stagnant_meta_epochs >= 2:
+            # Roll back to best strategy and perturb toward stronger cross-island exploration
+            nxt = replace(
+                self._best_strategy,
+                strategy_id=f"strat_v{self._strategy_version}_rollback_explore",
+                explore_max=min(0.90, round(self._best_strategy.explore_max + 0.08, 2)),
+                pivot_prob=min(0.28, round(self._best_strategy.pivot_prob + 0.06, 2)),
+                scarcity_beta=min(1.40, round(self._best_strategy.scarcity_beta + 0.15, 2)),
             )
-            self._normalize_weights(proposer.operator_weights)
-            self._stagnant_epochs = 0
-            action = "rollback_and_boost_explore"
+            action = "evox_rollback_and_diversify"
+            self._stagnant_meta_epochs = 0
+        elif dedup_reject_rate > 0.35:
+            # High PTX/IR duplicate rejection -> broaden exploration & crossover
+            nxt = replace(
+                cur,
+                strategy_id=f"strat_v{self._strategy_version}_anti_dup",
+                explore_max=min(0.88, round(cur.explore_max + 0.06, 2)),
+                crossover_prob=min(0.38, round(cur.crossover_prob + 0.05, 2)),
+                universal_op_prob=max(0.30, round(cur.universal_op_prob - 0.04, 2)),
+            )
+            action = "evox_expand_diversity_on_high_dedup"
+        elif current_hv > 0.40:
+            # Deep high-score plateau -> concentrate on universal fine-tuning + hook pruning
+            nxt = replace(
+                cur,
+                strategy_id=f"strat_v{self._strategy_version}_deep_refine",
+                explore_min=max(0.08, round(cur.explore_min - 0.02, 2)),
+                universal_op_prob=min(0.58, round(cur.universal_op_prob + 0.05, 2)),
+                prune_prob=min(0.28, round(cur.prune_prob + 0.04, 2)),
+                fitness_rank_alpha=min(1.50, round(cur.fitness_rank_alpha + 0.10, 2)),
+            )
+            action = "evox_deep_plateau_concentrate"
         else:
-            # Multiplicative weight update proportional to HV gain + archive progress
-            for op in OPERATOR_NAMES:
-                calls = max(1, self._op_calls.get(op, 0))
-                reward = (self._op_hv_gain[op] * 15.0 + self._op_progress_gain[op] * 0.4) / calls
-                factor = 1.0 + min(0.8, reward)
-                proposer.operator_weights[op] = max(
-                    0.05, proposer.operator_weights.get(op, 0.1) * (0.85 + 0.30 * factor)
-                )
-            self._normalize_weights(proposer.operator_weights)
+            nxt = replace(
+                cur,
+                strategy_id=f"strat_v{self._strategy_version}_adaptive",
+                ucb_c=round(max(0.8, min(1.8, cur.ucb_c + self.rng.choice([-0.1, 0.1]))), 2),
+                ada_rho=round(max(0.5, min(0.85, cur.ada_rho + self.rng.choice([-0.05, 0.05]))), 2),
+            )
+            action = "evox_adaptive_step"
 
-        self._reset_counters()
-        return action
-
-    @staticmethod
-    def _normalize_weights(weights: Dict[str, float]) -> None:
-        total = sum(weights.values())
-        if total <= 0:
-            return
-        for k in list(weights.keys()):
-            weights[k] = round(weights[k] / total, 4)
-
-    def _reset_counters(self) -> None:
-        self._op_calls.clear()
-        for op in OPERATOR_NAMES:
-            self._op_hv_gain[op] = 0.0
-            self._op_progress_gain[op] = 0.0
+        self.active_strategy = nxt
+        archive.apply_strategy(nxt)
+        proposer.apply_strategy(nxt)
+        return action, j_score
 
     def run_meta_epoch(
         self,
         *,
         generation: int,
-        archive: ParetoMapElitesArchive,
+        archive: MultiIslandAdaEvolveArchive,
         evaluator: SingleGpuEvaluator,
         proposer: CausalEvolutionProposer,
+        refinery: KnowledgeRefineryProtocol,
+        dedup_reject_rate: float = 0.0,
         enable_adversarial: bool = True,
     ) -> MetaEpochSummary:
-        """Execute one complete outer-loop Meta-RSI cycle."""
+        """Execute one complete Outer Meta-RSI cycle (Refinery -> Scratchpad -> EvoX -> RQGM)."""
         self.epoch_count += 1
         hv_before = archive.hypervolume()
 
-        # 1. Distill empirical deadlock laws into persistent knowledge base
-        laws = self.distill_hardware_laws(archive)
+        # 1. Synthesize 3-layer Online Meta-Scratchpad from archive + dual-witness refinery
+        pad = self.synthesize_meta_scratchpad(archive, refinery)
 
-        # 2. Evolve proposer operator policy (with automatic rollback on stagnation)
-        policy_action = self.evolve_operator_policy(
-            proposer, hv_before, evaluator.meta_epoch
+        # 2. EvoX SearchStrategySpec meta-evolution with J(S|D) & rollback
+        policy_action, j_score = self.evolve_search_strategy(
+            archive=archive,
+            proposer=proposer,
+            current_hv=hv_before,
+            suite_epoch=evaluator.meta_epoch,
+            dedup_reject_rate=dedup_reject_rate,
         )
 
-        # 3. Adversarial torture co-evolution (audit champions -> guardrail check -> re-evaluate)
+        # 3. RQGM Parametric Red-Team Co-Evolution (epoch boundary)
         injected_id: Optional[str] = None
         impact: Dict[str, int] = {}
         if enable_adversarial:
-            cand_case_id = self.select_adversarial_case(archive, evaluator)
-            if cand_case_id is not None:
-                spec = self.adversarial_catalog[cand_case_id]
-                admitted, _msg = evaluator.add_adversarial_case(spec)
+            front = archive.pareto_front()
+            active_ids = set(evaluator.active_case_ids())
+            red_spec, _pred_exposed = self.red_team.select_sharpest_attack(
+                evaluator.backend, front, active_ids
+            )
+            if red_spec is not None:
+                admitted, _msg = evaluator.add_adversarial_case(red_spec)
                 if admitted:
-                    injected_id = cand_case_id
+                    injected_id = red_spec.case_id
                     impact = archive.reevaluate_all(evaluator)
-                    # Re-distill immediately with newly exposed deadlock traces!
-                    laws = self.distill_hardware_laws(archive)
+                    # Re-ingest freshly exposed deadlocks into Dual-Witness Refinery
+                    for rec in archive.all_records():
+                        if not rec.all_torture_passed:
+                            refinery.ingest_evaluation(rec)
+                    pad = self.synthesize_meta_scratchpad(archive, refinery)
                     self._last_suite_epoch = evaluator.meta_epoch
-                    self._best_hv_in_suite_epoch = archive.hypervolume()
 
         hv_after = archive.hypervolume()
+        self._epoch_hv_start = hv_after
+        self._epoch_evals = 0
+
+        rstats = refinery.summary_stats()
         summary = MetaEpochSummary(
             epoch=self.epoch_count,
             generation=generation,
-            laws_distilled=len(laws),
+            established_laws=rstats["established"],
+            revoked_laws=rstats["revoked"],
+            strategy_id=self.active_strategy.strategy_id,
+            evox_j_score=j_score,
+            policy_action=policy_action,
             adversarial_injected=injected_id,
             adversarial_impact=impact,
-            policy_action=policy_action,
             hypervolume_before=hv_before,
             hypervolume_after=hv_after,
-            operator_weights=dict(proposer.operator_weights),
+            scratchpad_insights=len(pad.global_insights),
+            population_snapshot=archive.population_descriptor(),
         )
         self.epoch_logs.append(summary)
         return summary
