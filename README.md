@@ -1,29 +1,41 @@
 # cuda-persistent-sync
 
-探索在普通 AI 框架（以 PyTorch 为代表）计算过程中，如何以**低侵入、无 MPS 依赖、不阻塞主模型**的方式，在 GPU 上运行一个极小资源占用（默认 1 block / 256 threads）的常驻 Persistent Kernel，并通过 **HBM 直接同步协同**。
+探索在普通 AI 框架（以 PyTorch 为代表）计算过程中，如何以**低侵入、无 MPS 依赖、不阻塞主模型**的方式，在单张 GPU 上构建**极简副流（最低 1 thread、μs 级 GPU 侧调度、禁止高频 Host 下发）**与主计算流的零死锁 HBM 协同并发框架，并通过**双后端 RSI（Recursive Self-Improvement）框架**自动分析和演化出帕累托最优方案。
 
-## 核心约束与目标
+## 核心架构与双后端设计
 
-1. **极小资源常驻**：Persistent Kernel 默认仅占 `1 block, 256 threads`（低寄存器、极小共享内存），空闲时通过 `__nanosleep` 让出调度槽位。
-2. **不阻塞主模型**：兼容常规 PyTorch 前向/反向算子，避免 Stream 0 隐式同步、Hyper-Q 队头阻塞、全 SM 占用死锁以及隐式 `cudaDeviceSynchronize` / `cudaFree`。
-3. **HBM 直接协同**：主模型计算流（`compute_stream`）与常驻流（`persist_stream`）直接通过 HBM 无锁环形队列（`submit_seq` / `ack_seq`）交互，**前向过程 CPU 零往返同步**，支持主分支计算与常驻任务并发重叠。
-4. **对底层低侵入**：**放弃 CUDA MPS + 独立进程方案**（避免容器 Sidecar、MPS Daemon、故障连坐及动态 Tensor 难以零拷贝的问题），重点探索同进程下的低侵入架构演进。
-
-## 仓库结构
-
-- [docs/architecture.md](docs/architecture.md)：根因分析、放弃 MPS 的原因，以及下一步待讨论和验证的低侵入架构方向。
-- [examples/baseline_hbm_sync.py](examples/baseline_hbm_sync.py)：单文件可运行的 PyTorch + CUDA C++ 内联扩展基线原型（Non-blocking 双流 + HBM 无锁环形队列 + Startup Ready 握手 + Tensor 生命周期保活）。
-
-## 快速运行基线原型
-
-```bash
-export PYTORCH_CUDA_ALLOC_CONF=backend:cudaMallocAsync
-export CUDA_DEVICE_MAX_CONNECTIONS=32
-python3 examples/baseline_hbm_sync.py
+```text
+rsi/
+├── core/        # ConcurrencyGenome 并发框架基因模型（覆盖 P1..P5 范式与正交协议基因）
+├── codegen/     # 从任意 Genome 自动生成可编译的真实 CUDA C++ + LD_PRELOAD 源码
+├── backends/
+│   ├── base.py          # 统一 ExecutionBackend 契约 + [CUDA_SPEC]/[NEEDS_SILICON] 硬件画像
+│   ├── sim_backend.py   # 轻量单卡并发语义仿真 + Wait-For Graph 死锁环分析（无 GPU 即可高速跑）
+│   └── cuda_backend.py  # 真实 PyTorch + CUDA C++ / Driver API 执行与真机校准后端（有卡一键切换）
+├── eval/        # 不可变评估核（Tier 0 静态审计 + Tier 1 D1-D6/对抗死锁刑讯 + Tier 2 微秒压测）
+├── engine/      # 双环 RSI 引擎（MAP-Elites + 精确三维超体积 + 因果诊断 Proposer + Meta-Evolver）
+└── run_rsi.py   # 命令行入口
 ```
 
-使用 Nsight Systems 验证真并发重叠：
+- [docs/rsi_single_gpu_design.md](docs/rsi_single_gpu_design.md)：单卡 D1–D6 死锁机理分析、P1–P5 设计空间与双后端 RSI 详细设计。
+- [docs/architecture.md](docs/architecture.md)：前期架构权衡与放弃 CUDA MPS 的原因分析。
+- [examples/baseline_hbm_sync.py](examples/baseline_hbm_sync.py)：单文件可运行的 PyTorch + CUDA C++ 基线原型。
+
+## 快速运行（纯 CPU 即可跑通完整双环 RSI）
+
+运行单元与集成测试：
 
 ```bash
-nsys profile --trace=cuda -o persistent_test python3 examples/baseline_hbm_sync.py
+python3 -m unittest discover -s tests -v
 ```
+
+在无 GPU 机器上运行完整单卡双环 RSI 演化实验（支持 `ampere_a100` / `hopper_h100` / `ada_4090` / `stress_8sm`）：
+
+```bash
+python3 -m rsi.run_rsi --backend sim --gpu ampere_a100 --generations 36 --meta-interval 8 --output-dir outputs/a100_run
+```
+
+运行完成后将在 `outputs/a100_run/` 生成：
+- `rsi_report.md`：包含种子死锁体检表、帕累托前沿架构对比、外环 Meta-RSI 对抗演化日志与蒸馏出的单卡硬件铁律；
+- `single_gpu_deadlock_laws.json`：结构化单卡死锁规律库；
+- `pareto_cuda/`：每个帕累托优胜架构对应的**真实 CUDA C++ 源码与薄层 Hook Shim**，接入 GPU 后可直接切换 `--backend cuda` 进行真机校准与复核。
