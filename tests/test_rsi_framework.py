@@ -7,7 +7,10 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from rsi.backends.base import GPU_PROFILES
+import sys
+
+from rsi.backends.base import GPU_PROFILES, TortureCaseSpec
+from rsi.backends.cuda_backend import CudaBackend, run_isolated_subprocess
 from rsi.backends.sim_backend import SimBackend
 from rsi.codegen.cuda_emitter import emit_cuda_extension_bundle, render_cuda_source
 from rsi.components.dedup import CanonicalFingerprintDeduplicator, normalize_ptx_text
@@ -216,14 +219,88 @@ class TestSingleGpuRsiV2Framework(unittest.TestCase):
             self.assertTrue(traj_path.exists())
             db.close()
 
-    def test_cuda_emitter_generates_uniform_exit_bundle(self) -> None:
-        g = build_seed_genomes(min_green_ctx_sms=2)[2]
+    def test_cuda_emitter_generates_uniform_exit_and_full_runtime(self) -> None:
+        g_p2 = build_seed_genomes(min_green_ctx_sms=2)[2]
+        g_p4 = build_seed_genomes(min_green_ctx_sms=2)[4]
         with tempfile.TemporaryDirectory() as tmp:
-            bundle = emit_cuda_extension_bundle(g, Path(tmp))
+            bundle = emit_cuda_extension_bundle(g_p2, Path(tmp))
             cu_text = Path(bundle["cuda_source"]).read_text(encoding="utf-8")
-            self.assertIn("side_scheduler_kernel", cu_text)
-            self.assertIn("__shared__ int s_exit;", cu_text)
-            self.assertIn("read_globaltimer_ns", cu_text)
+            for required_sym in (
+                "side_scheduler_kernel",
+                "__shared__ int s_exit;",
+                "read_globaltimer_ns",
+                "cuDevSmResourceSplitByCount",
+                "cuGreenCtxCreate",
+                "cuStreamWaitValue64",
+                "side_init",
+                "side_signal_from_main",
+                "side_wait_on_main",
+                "side_read_telemetry",
+                "side_read_latency_rings",
+                "side_scheduler_yield_and_drain",
+                "side_scheduler_main_sm_count",
+                "side_teardown",
+            ):
+                self.assertIn(required_sym, cu_text, f"Missing symbol {required_sym} in emitted .cu")
+            self.assertTrue(Path(bundle["build_script"]).exists())
+
+            p4_cu = render_cuda_source(g_p4)
+            self.assertIn("cudaGraphCondTypeWhile", p4_cu)
+            self.assertIn("cond_graph_tick_kernel", p4_cu)
+
+    def test_gcc_compiles_generated_hook_shims_zero_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cb = CudaBackend(self.profile, work_dir=Path(tmp))
+            self.assertIsNotNone(cb.env["gcc_path"], "gcc must be present to verify hook_shim.c")
+            # Test 1: Full hooks enabled (sync + coop + sm_count + stream0 redirect)
+            g_all = ConcurrencyGenome(
+                name="all_hooks_test",
+                paradigm="P2_green_ctx",
+                sync_yield_hook=True,
+                coop_yield_hook=True,
+                sm_count_hook=True,
+                stream0_policy="redirect_non_blocking",
+                sm_partition_mode="green_ctx_complementary",
+                green_ctx_side_sms=2,
+            )
+            res_all = cb.compile_hook_shim(g_all)
+            self.assertTrue(res_all["compiled"], f"gcc failed on full hooks: {res_all['stderr']}")
+            self.assertTrue(Path(res_all["so_path"]).exists())
+
+            # Test 2: Zero hooks enabled
+            g_none = build_seed_genomes(2)[0]
+            res_none = cb.compile_hook_shim(g_none)
+            self.assertTrue(res_none["compiled"], f"gcc failed on zero hooks: {res_none['stderr']}")
+
+    def test_cuda_backend_sigkill_watchdog_recovers_deadlock_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_file = Path(tmp) / "phase.txt"
+            hang_script = (
+                "import pathlib, time; "
+                f"pathlib.Path({str(phase_file)!r}).write_text('COOPERATIVE_KERNEL_RESIDENCY'); "
+                "time.sleep(30)"
+            )
+            proc_out = run_isolated_subprocess(
+                [sys.executable, "-c", hang_script],
+                env={},
+                timeout_s=0.35,
+                phase_file=phase_file,
+            )
+            self.assertTrue(proc_out["timed_out"])
+            self.assertEqual(proc_out["returncode"], -9)
+            self.assertEqual(proc_out["last_phase"], "COOPERATIVE_KERNEL_RESIDENCY")
+
+            case = TortureCaseSpec(
+                case_id="T_D5_coop_launch",
+                category="D5",
+                description="Watchdog test",
+                timeout_s=0.35,
+            )
+            parsed = CudaBackend._parse_torture_worker_output(case, proc_out)
+            self.assertFalse(parsed.passed)
+            self.assertEqual(parsed.status, "DEADLOCK")
+            self.assertEqual(parsed.hang_phase, "COOPERATIVE_KERNEL_RESIDENCY")
+            self.assertEqual(parsed.root_cause_tag, "D5_COOP_SM_RESIDENCY_DEADLOCK")
 
     # -------------------- 6. End-to-End v2 Dual-Loop RSI Run --------------------
     def test_end_to_end_v2_dual_loop_rsi(self) -> None:

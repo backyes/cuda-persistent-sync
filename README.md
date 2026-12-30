@@ -46,3 +46,25 @@ python3 -m rsi.run_rsi --backend sim --gpu ampere_a100 --generations 40 --batch-
 - `lineage.sqlite` & `trajectories_rlvr.jsonl`：可断点续跑、支持跨会话热启动（`--shared-lineage-db`）的关系谱系库与 L3 RLVR 轨迹数据集；
 - `refinery/`：带 SHA-256 不可变观测文件（`obs/`）与追加事件账本（`ledger.jsonl`）的知识精炼厂；
 - `cas/`：经 Blind OOD 守门通过后原子晋升的真实 CUDA C++ 与 `LD_PRELOAD` Hook Shim 源码包。
+
+## 真机 NVIDIA GPU 运行与硅片校准
+
+仓库已内置完整的真机执行栈（[rsi/cuda_runtime/](rsi/cuda_runtime/)）与 3 套可直接编译的冠军并发框架源码包（[candidates/](candidates/)）：
+
+- `candidates/a100_p2_green_ctx_1t/`：A100 1-thread 零死锁冠军（2-SM Green Context + `sync_yield` + `sm_count` Hook）
+- `candidates/h100_p2_green_ctx_1t/`：H100 1-thread 零死锁冠军（8-SM Green Context + `sync_yield` + `sm_count` Hook）
+- `candidates/h100_p1_zero_sm_tax_1t/`：H100 零 SM 切分税变体（无 Green Context，适用于无手写全 SM 软屏障的框架）
+
+在安装有 NVIDIA GPU + `nvcc` + `gcc` 的机器上直接执行：
+
+```bash
+# 1. 编译单套冠军 .so 与 LD_PRELOAD Hook Shim
+CUDA_ARCH=sm_80 bash candidates/a100_p2_green_ctx_1t/build_*.sh
+
+# 2. 运行 Sim-to-Real 硅片校准（实测 8 项 [NEEDS_SILICON] 参数与 Green Context 同步行为）
+python3 -m rsi.run_rsi --backend cuda --gpu ampere_a100 --calibrate
+
+# 3. 直接在真机 GPU 上运行 v2 双环 RSI（自动开启 S0-S3 漏斗与进程组 SIGKILL 防死锁看门狗）
+python3 -m rsi.run_rsi --backend cuda --gpu ampere_a100 --generations 20 --meta-interval 5 --output-dir outputs/silicon_run
+```
+
