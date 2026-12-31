@@ -331,6 +331,143 @@ class TestSingleGpuRsiV2Framework(unittest.TestCase):
             self.assertTrue((Path(tmp) / "refinery" / "refinery_cards.json").exists())
             self.assertTrue((Path(tmp) / "cas" / "cas_manifest.json").exists())
 
+    # -------------------- 7. H20 Silicon Calibration Deadlock Fix & Diagnostics --------------------
+    def test_hopper_h20_profile_and_cli_options(self) -> None:
+        from rsi.run_rsi import parse_args
+
+        h20 = GPU_PROFILES["hopper_h20"]
+        self.assertEqual(h20.arch, "sm_90")
+        self.assertEqual(h20.total_sms, 78)
+        self.assertEqual(h20.green_ctx_min_sms, 8)
+        self.assertEqual(h20.smem_bytes_per_sm, 228 * 1024)
+
+        args = parse_args(["--backend", "cuda", "--gpu", "hopper_h20", "--device-id", "2", "--calibrate"])
+        self.assertEqual(args.gpu, "hopper_h20")
+        self.assertEqual(args.device_id, 2)
+        self.assertTrue(args.calibrate)
+
+    def test_calibration_deadlock_fixes_and_ctypes_abi_alignment(self) -> None:
+        import ctypes
+        from rsi.cuda_runtime.gpu_worker import SiliconCalibrationOut
+
+        # 18 x int32 (72B, 8-byte aligned) + 9 x double (72B) = 144 bytes with zero padding
+        self.assertEqual(ctypes.sizeof(SiliconCalibrationOut), 18 * 4 + 9 * 8)
+
+        cu_src = (REPO_ROOT / "rsi" / "cuda_runtime" / "torture_kernels.cu").read_text(encoding="utf-8")
+        for required in (
+            "struct alignas(128) PingPongBuf",
+            "coop_2sm_ping_pong_kernel",
+            "intra_cta_ping_pong_kernel",
+            "cross_stream_responder_kernel",
+            "cudaLaunchCooperativeKernel",
+            "intra_cta_ping_pong_kernel<<<1, 64",
+            "kTortureHardBailoutNs",
+            "torture_cal_device_info",
+            "torture_cal_host_launch",
+            "torture_cal_coop_2sm_rtt",
+            "torture_cal_intra_cta_rtt",
+            "torture_cal_cross_stream_probe",
+            "torture_cal_stream_mem_ops",
+            "torture_cal_cdp_tail",
+            "torture_cal_yield_drain",
+        ):
+            self.assertIn(required, cu_src, f"Missing '{required}' in torture_kernels.cu")
+
+    def test_calibrate_hardware_surfaces_timeout_phase_and_stdout_when_stderr_empty(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cb = CudaBackend(GPU_PROFILES["hopper_h20"], work_dir=Path(tmp))
+            fake_out = {
+                "timed_out": True,
+                "returncode": -9,
+                "stdout": "partial worker stdout",
+                "stderr": "",
+                "last_phase": "CAL_COOP_2SM_RTT",
+            }
+            with mock.patch.object(cb, "_require_gpu"), mock.patch.object(
+                cb, "ensure_torture_so", return_value=Path(tmp) / "libtorture_kernels.so"
+            ), mock.patch("rsi.backends.cuda_backend.run_isolated_subprocess", return_value=fake_out):
+                with self.assertRaises(RuntimeError) as ctx:
+                    cb.calibrate_hardware()
+
+            msg = str(ctx.exception)
+            self.assertIn("timed_out=True", msg)
+            self.assertIn("returncode=-9", msg)
+            self.assertIn("last_phase=CAL_COOP_2SM_RTT", msg)
+            self.assertIn("partial worker stdout", msg)
+            self.assertIn("<empty>", msg)
+
+    def test_calibrate_hardware_detects_h20_mismatch_and_handles_probe_inconclusive(self) -> None:
+        import json
+        from unittest import mock
+        from rsi.backends.base import TortureCaseResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cb = CudaBackend(GPU_PROFILES["ampere_a100"], work_dir=Path(tmp))
+            cb.env["gpu_name"] = "NVIDIA H20, 550.90"
+            captured_env = {}
+
+            def _fake_run(cmd, *, env, timeout_s, phase_file):
+                captured_env.update(env)
+                return {
+                    "timed_out": False,
+                    "returncode": 0,
+                    "stdout": json.dumps(
+                        {
+                            "total_sms": 78,
+                            "compute_capability": "9.0",
+                            "supports_green_ctx": True,
+                            "supports_stream_mem_ops": True,
+                            "supports_coop_launch": True,
+                            "rtt_mode": "coop_2sm",
+                            "coop_sm_ids": [0, 1],
+                            "host_launch_overhead_us": 6.2,
+                            "hbm_sync_rtt_us": 0.95,
+                        }
+                    ),
+                    "stderr": "[CAL] done",
+                    "last_phase": "CAL_DONE",
+                }
+
+            inconclusive = TortureCaseResult(
+                case_id="CAL_green_ctx_device_sync",
+                category="D3",
+                passed=False,
+                status="ERROR",
+                hang_phase="INIT",
+                details="mock init failure",
+            )
+            with mock.patch.object(cb, "_require_gpu"), mock.patch.object(
+                cb, "ensure_torture_so", return_value=Path(tmp) / "libtorture_kernels.so"
+            ), mock.patch(
+                "rsi.backends.cuda_backend.run_isolated_subprocess", side_effect=_fake_run
+            ), mock.patch.object(
+                cb, "run_torture_case", return_value=inconclusive
+            ):
+                cal = cb.calibrate_hardware()
+
+            self.assertEqual(captured_env.get("CUDA_DEVICE_MAX_CONNECTIONS"), "32")
+            self.assertEqual(cal["recommended_profile"], "hopper_h20")
+            self.assertIn("--gpu hopper_h20", cal["profile_mismatch_warning"])
+            # Must stay -1 (inconclusive) on INIT error rather than falsely claiming D3 block!
+            self.assertEqual(cal["green_ctx_blocks_device_sync"], -1)
+            self.assertEqual(cal["green_ctx_sync_probe_phase"], "INIT")
+
+    def test_cuda_emitter_green_ctx_non_blocking_and_safety_timeout(self) -> None:
+        g = ConcurrencyGenome(
+            name="gctx_default_flag_test",
+            paradigm="P2_green_ctx",
+            side_stream_flags="default",
+            sm_partition_mode="green_ctx_complementary",
+            green_ctx_side_sms=8,
+        )
+        cu = render_cuda_source(g)
+        self.assertIn("cudaFree(0);", cu)
+        self.assertIn("SIDE_SAFETY_TIMEOUT_NS", cu)
+        # Green Context stream creation MUST always pass CU_STREAM_NON_BLOCKING per CUDA 12.4+ spec
+        self.assertIn("g_side_gctx, CU_STREAM_NON_BLOCKING, side_prio", cu)
+
 
 if __name__ == "__main__":
     unittest.main()

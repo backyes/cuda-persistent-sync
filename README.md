@@ -35,7 +35,7 @@ L4  rsi/run_rsi.py       纯装配入口（Composition Root）
 python3 -m unittest discover -s tests -v
 ```
 
-在无 GPU 机器上运行完整 v2 双环 RSI 演化实验（支持 `ampere_a100` / `hopper_h100` / `ada_4090` / `stress_8sm`）：
+在无 GPU 机器上运行完整 v2 双环 RSI 演化实验（支持 `ampere_a100` / `hopper_h100` / `hopper_h20` / `ada_4090` / `stress_8sm`）：
 
 ```bash
 python3 -m rsi.run_rsi --backend sim --gpu ampere_a100 --generations 40 --batch-size 5 --islands 4 --meta-interval 8 --output-dir outputs/a100_v2
@@ -52,19 +52,19 @@ python3 -m rsi.run_rsi --backend sim --gpu ampere_a100 --generations 40 --batch-
 仓库已内置完整的真机执行栈（[rsi/cuda_runtime/](rsi/cuda_runtime/)）与 3 套可直接编译的冠军并发框架源码包（[candidates/](candidates/)）：
 
 - `candidates/a100_p2_green_ctx_1t/`：A100 1-thread 零死锁冠军（2-SM Green Context + `sync_yield` + `sm_count` Hook）
-- `candidates/h100_p2_green_ctx_1t/`：H100 1-thread 零死锁冠军（8-SM Green Context + `sync_yield` + `sm_count` Hook）
-- `candidates/h100_p1_zero_sm_tax_1t/`：H100 零 SM 切分税变体（无 Green Context，适用于无手写全 SM 软屏障的框架）
+- `candidates/h100_p2_green_ctx_1t/`：H100/H20 1-thread 零死锁冠军（8-SM Green Context + `sync_yield` + `sm_count` Hook）
+- `candidates/h100_p1_zero_sm_tax_1t/`：H100/H20 零 SM 切分税变体（无 Green Context，适用于无手写全 SM 软屏障的框架）
 
-在安装有 NVIDIA GPU + `nvcc` + `gcc` 的机器上直接执行：
+在安装有 NVIDIA GPU + `nvcc` + `gcc` 的机器上直接执行（以 Hopper H20 `sm_90` 为例，A100 请将 `--gpu` 换为 `ampere_a100`）：
 
 ```bash
 # 1. 编译单套冠军 .so 与 LD_PRELOAD Hook Shim
-CUDA_ARCH=sm_80 bash candidates/a100_p2_green_ctx_1t/build_*.sh
+CUDA_ARCH=sm_90 bash candidates/h100_p2_green_ctx_1t/build_*.sh
 
-# 2. 运行 Sim-to-Real 硅片校准（实测 8 项 [NEEDS_SILICON] 参数与 Green Context 同步行为）
-python3 -m rsi.run_rsi --backend cuda --gpu ampere_a100 --calibrate
+# 2. 运行 Sim-to-Real 硅片校准（实测 2-SM 协同 RTT、有界跨流并发探针、Stream MemOps、CDP2 与 Green Context 同步行为）
+python3 -m rsi.run_rsi --backend cuda --gpu hopper_h20 --calibrate
 
 # 3. 直接在真机 GPU 上运行 v2 双环 RSI（自动开启 S0-S3 漏斗与进程组 SIGKILL 防死锁看门狗）
-python3 -m rsi.run_rsi --backend cuda --gpu ampere_a100 --generations 20 --meta-interval 5 --output-dir outputs/silicon_run
+python3 -m rsi.run_rsi --backend cuda --gpu hopper_h20 --generations 20 --meta-interval 5 --output-dir outputs/silicon_run
 ```
 

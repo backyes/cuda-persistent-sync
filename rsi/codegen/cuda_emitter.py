@@ -113,6 +113,9 @@ def render_cuda_source(genome: ConcurrencyGenome) -> str:
 #define REARM_HW_WAITVAL        {rearm_waitval}
 #define USE_READY_HANDSHAKE     {ready_hs}
 #define REDIRECT_STREAM0        {redirect_s0}
+#ifndef SIDE_SAFETY_TIMEOUT_NS
+#define SIDE_SAFETY_TIMEOUT_NS  0ULL
+#endif
 
 struct alignas(128) SideControlBlock {{
   alignas(128) uint64_t submit_seq;
@@ -238,7 +241,8 @@ side_scheduler_kernel(SideControlBlock* __restrict__ ctrl,
         s_exit = 1;
       }} else {{
         uint64_t now = read_globaltimer_ns();
-        if (IDLE_EXIT_NS > 0 && (now - last_work_ns) >= IDLE_EXIT_NS) {{
+        if ((IDLE_EXIT_NS > 0 && (now - last_work_ns) >= IDLE_EXIT_NS) ||
+            (SIDE_SAFETY_TIMEOUT_NS > 0ULL && (now - last_work_ns) >= SIDE_SAFETY_TIMEOUT_NS)) {{
           st_rel_sys_i32(&hctrl->active_flag, 0);
           s_exit = 1;
         }} else {{{cdp_block}{cond_block}
@@ -318,8 +322,13 @@ __global__ void main_wait_kernel(const SideControlBlock* __restrict__ ctrl,
 #else
   uint64_t target = static_target_seq;
 #endif
+  uint64_t wait_start_ns = read_globaltimer_ns();
   while (ld_acq_gpu_u64(&ctrl->ack_seq) < target) {{
     if (ld_acq_sys_i32(&hctrl->yield_flag) != 0) return;
+    if (SIDE_SAFETY_TIMEOUT_NS > 0ULL &&
+        (read_globaltimer_ns() - wait_start_ns) >= SIDE_SAFETY_TIMEOUT_NS) {{
+      return;
+    }}
 #if __CUDA_ARCH__ >= 700
     __nanosleep(100);
 #endif
@@ -436,6 +445,9 @@ int side_init(int device_id) {{
   g_device_id = device_id;
   cudaError_t cerr = cudaSetDevice(device_id);
   if (cerr != cudaSuccess) return static_cast<int>(cerr);
+  // Materialize the CUDA runtime primary context before invoking Driver API calls.
+  cerr = cudaFree(0);
+  if (cerr != cudaSuccess) return static_cast<int>(cerr);
 
   CUresult cu_res = cuInit(0);
   if (cu_res != CUDA_SUCCESS) return -100 - static_cast<int>(cu_res);
@@ -465,9 +477,15 @@ int side_init(int device_id) {{
   cu_res = cuGreenCtxCreate(&g_side_gctx, side_desc, cu_dev, CU_GREEN_CTX_DEFAULT_STREAM);
   if (cu_res != CUDA_SUCCESS) return -230 - static_cast<int>(cu_res);
 
-  unsigned int s_flags = USE_NON_BLOCKING ? CU_STREAM_NON_BLOCKING : CU_STREAM_DEFAULT;
+  // Per CUDA 12.4+ Driver API spec, CU_STREAM_NON_BLOCKING must be specified for Green Context streams.
+  int side_prio = 0;
+  if (USE_HIGH_PRIO) {{
+    int low_p = 0, high_p = 0;
+    cudaDeviceGetStreamPriorityRange(&low_p, &high_p);
+    side_prio = high_p;
+  }}
   cu_res = cuGreenCtxStreamCreate(
-      reinterpret_cast<CUstream*>(&g_side_stream), g_side_gctx, s_flags, 0);
+      reinterpret_cast<CUstream*>(&g_side_stream), g_side_gctx, CU_STREAM_NON_BLOCKING, side_prio);
   if (cu_res != CUDA_SUCCESS) return -240 - static_cast<int>(cu_res);
 
 #if USE_COMPLEMENTARY_CTX
@@ -954,6 +972,7 @@ def render_build_script(genome: ConcurrencyGenome) -> str:
     """Emit a portable one-command build script for compiling the bundle on a GPU host."""
     gid = genome.genome_id()
     rdc = "-rdc=true " if genome.paradigm == "P3_cdp2_tail" else ""
+    devrt = " -lcudadevrt" if genome.paradigm == "P3_cdp2_tail" else ""
     per_thr = "--default-stream per-thread " if genome.stream0_policy == "per_thread_default" else ""
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -966,7 +985,7 @@ gcc -shared -fPIC -O2 -Wall -Wextra -Werror \\
 
 echo "[2/2] Compiling CUDA side scheduler runtime (arch=$ARCH)..."
 nvcc -shared -Xcompiler -fPIC -O3 -arch="$ARCH" {per_thr}{rdc}-maxrregcount={genome.side_regs_per_thread} \\
-    "$DIR/candidate_{gid}_{genome.paradigm}.cu" -o "$DIR/libcandidate_{gid}.so" -lcuda
+    "$DIR/candidate_{gid}_{genome.paradigm}.cu" -o "$DIR/libcandidate_{gid}.so" -lcuda{devrt}
 
 echo "Built: $DIR/libcandidate_{gid}.so and $DIR/libhook_shim_{gid}.so"
 """
