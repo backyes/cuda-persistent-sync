@@ -8,7 +8,7 @@ Examples:
     python3 -m rsi.run_rsi --backend sim --gpu hopper_h100 --shared-lineage-db outputs/shared_lineage.sqlite
 
     # Probe real GPU environment & S0-S3 silicon calibration when GPU is attached:
-    python3 -m rsi.run_rsi --backend cuda --gpu hopper_h100 --calibrate
+    python3 -m rsi.run_rsi --backend cuda --gpu hopper_h20 --calibrate
 """
 
 from __future__ import annotations
@@ -38,6 +38,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=list(GPU_PROFILES.keys()),
         default="ampere_a100",
         help="Target GPU hardware profile.",
+    )
+    p.add_argument(
+        "--device-id",
+        type=int,
+        default=0,
+        help="CUDA device index when using `--backend cuda` (default: 0).",
     )
     p.add_argument("--generations", type=int, default=32, help="Inner-loop RSI generations.")
     p.add_argument("--batch-size", type=int, default=5, help="Candidates proposed per generation.")
@@ -78,13 +84,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.backend == "cuda":
         env = detect_cuda_environment()
-        backend = CudaBackend(profile)
+        backend = CudaBackend(profile, device_id=args.device_id)
         if args.calibrate:
             print(json.dumps(backend.calibrate_hardware(), indent=2))
             return 0
-        if not (env["has_gpu"] and env["has_torch_cuda"] and env["nvcc_path"]):
+        if not (env["has_gpu"] and env["nvcc_path"] and env["gcc_path"]):
             print(
-                f"[ERROR] Real GPU environment unavailable ({env}). Re-run with `--backend sim`.",
+                f"[ERROR] Real GPU + nvcc + gcc environment unavailable ({env}). Re-run with `--backend sim`.",
                 file=sys.stderr,
             )
             return 2

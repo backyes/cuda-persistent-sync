@@ -94,6 +94,45 @@ GPU_PROFILES: Dict[str, GpuProfile] = {
             "Conservative assumption: cudaDeviceSynchronize drains all Green Contexts on device",
         ),
     ),
+    "hopper_h20": GpuProfile(
+        name="hopper_h20",
+        arch="sm_90",
+        total_sms=78,
+        max_warps_per_sm=64,
+        regs_per_sm=65536,
+        smem_bytes_per_sm=228 * 1024,
+        green_ctx_min_sms=8,
+        supports_green_ctx=True,
+        supports_cond_graph=True,
+        supports_stream_mem_ops=True,
+        host_launch_overhead_us=SpecTaggedParam(
+            7.5, "us", "NEEDS_SILICON", "CUDA host-side launch latency on Hopper H20"
+        ),
+        hbm_sync_rtt_us=SpecTaggedParam(
+            0.90, "us", "NEEDS_SILICON", "Cross-SM HBM3/L2 acquire/release visibility RTT on H20"
+        ),
+        hw_wait_value_us=SpecTaggedParam(
+            0.75, "us", "NEEDS_SILICON", "cuStreamWaitValue64 command-processor reaction on H20"
+        ),
+        hw_write_value_us=SpecTaggedParam(
+            0.45, "us", "NEEDS_SILICON", "cuStreamWriteValue64 frontend write overhead on H20"
+        ),
+        cdp_tail_gap_us=SpecTaggedParam(
+            3.2, "us", "NEEDS_SILICON", "CDP2 cudaStreamTailLaunch inter-CTA gap on H20"
+        ),
+        cond_graph_loop_us=SpecTaggedParam(
+            2.1, "us", "NEEDS_SILICON", "CUDA 12.4 WHILE conditional graph loop overhead on H20"
+        ),
+        sync_yield_drain_us=SpecTaggedParam(
+            2.2, "us", "NEEDS_SILICON", "Mapped host stop_flag write to SM exit latency on H20"
+        ),
+        green_ctx_blocks_device_sync=SpecTaggedParam(
+            1.0,
+            "bool",
+            "NEEDS_SILICON",
+            "Conservative assumption: cudaDeviceSynchronize drains all Green Contexts on device",
+        ),
+    ),
     "ampere_a100": GpuProfile(
         name="ampere_a100",
         arch="sm_80",

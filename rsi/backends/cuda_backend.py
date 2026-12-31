@@ -104,6 +104,26 @@ def detect_cuda_environment() -> Dict[str, Any]:
     }
 
 
+def _format_subprocess_failure(label: str, proc_out: Dict[str, Any]) -> str:
+    """Format full subprocess diagnostics (never swallowing empty stderr on timeout/SIGKILL)."""
+    stdout_tail = (proc_out.get("stdout") or "").strip()[-1000:] or "<empty>"
+    stderr_tail = (proc_out.get("stderr") or "").strip()[-1000:] or "<empty>"
+    return (
+        f"{label} (timed_out={proc_out.get('timed_out')}, "
+        f"returncode={proc_out.get('returncode')}, "
+        f"last_phase={proc_out.get('last_phase', 'UNKNOWN')})\n"
+        f"--- stdout (tail) ---\n{stdout_tail}\n"
+        f"--- stderr (tail) ---\n{stderr_tail}"
+    )
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def run_isolated_subprocess(
     cmd: List[str],
     *,
@@ -133,10 +153,7 @@ def run_isolated_subprocess(
             else "UNKNOWN",
         }
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        _kill_process_group(proc.pid)
         stdout, stderr = proc.communicate()
         last_phase = (
             phase_file.read_text(encoding="utf-8").strip()
@@ -150,6 +167,14 @@ def run_isolated_subprocess(
             "stderr": stderr,
             "last_phase": last_phase,
         }
+    except BaseException:
+        # Ensure Ctrl-C / SIGTERM / parent error never leaves an orphaned GPU worker behind.
+        _kill_process_group(proc.pid)
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+        raise
 
 
 class CudaBackend(ExecutionBackend):
@@ -292,6 +317,7 @@ class CudaBackend(ExecutionBackend):
             "-O3",
             f"-arch={self.gpu_profile.arch}",
             f"-maxrregcount={genome.side_regs_per_thread}",
+            "-DSIDE_SAFETY_TIMEOUT_NS=15000000000ULL",
             str(cu_file),
             "-o",
             str(cand_so),
@@ -299,6 +325,7 @@ class CudaBackend(ExecutionBackend):
         ]
         if genome.paradigm == "P3_cdp2_tail":
             cmd.insert(5, "-rdc=true")
+            cmd.append("-lcudadevrt")
         if genome.stream0_policy == "per_thread_default":
             cmd.insert(5, "--default-stream")
             cmd.insert(6, "per-thread")
@@ -329,6 +356,7 @@ class CudaBackend(ExecutionBackend):
             "-o",
             str(out_so),
             "-lcuda",
+            "-lcudadevrt",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=90, check=False)
         if res.returncode != 0:
@@ -480,11 +508,23 @@ class CudaBackend(ExecutionBackend):
                 status="ERROR",
                 hang_phase=proc_out["last_phase"],
                 root_cause_tag="SILICON_RUNTIME_CRASH",
-                details=f"Worker exited rc={proc_out['returncode']}: {(proc_out.get('stderr') or '')[-400:]}",
+                details=_format_subprocess_failure("Worker exited abnormally", proc_out),
                 spec_tags_triggered=["SILICON_VERIFIED"],
             )
 
-        payload = json.loads(stdout.splitlines()[-1])
+        try:
+            payload = json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError as exc:
+            return TortureCaseResult(
+                case_id=case.case_id,
+                category=case.category,
+                passed=False,
+                status="ERROR",
+                hang_phase=proc_out["last_phase"],
+                root_cause_tag="SILICON_WORKER_MALFORMED_OUTPUT",
+                details=_format_subprocess_failure(f"Invalid worker JSON ({exc})", proc_out),
+                spec_tags_triggered=["SILICON_VERIFIED"],
+            )
         return TortureCaseResult(
             case_id=case.case_id,
             category=case.category,
@@ -552,13 +592,16 @@ class CudaBackend(ExecutionBackend):
         ]
         env = self._build_worker_env(genome, shim_so, max_connections=32)
         proc_out = run_isolated_subprocess(cmd, env=env, timeout_s=60.0, phase_file=phase_file)
-        if proc_out["timed_out"] or proc_out["returncode"] != 0:
-            raise RuntimeError(
-                f"Real-GPU perf worker failed (timed_out={proc_out['timed_out']}, "
-                f"phase={proc_out['last_phase']}, stderr={proc_out['stderr'][-400:]})"
-            )
+        stdout = (proc_out.get("stdout") or "").strip()
+        if proc_out["timed_out"] or proc_out["returncode"] != 0 or not stdout:
+            raise RuntimeError(_format_subprocess_failure("Real-GPU perf worker failed", proc_out))
 
-        data = json.loads(proc_out["stdout"].strip().splitlines()[-1])
+        try:
+            data = json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                _format_subprocess_failure(f"Real-GPU perf worker malformed JSON ({exc})", proc_out)
+            ) from exc
         sm_pct = estimate_sm_footprint_pct(genome, self.gpu_profile)
         bottlenecks: List[str] = []
         if data["react_p99_us"] > 15.0:
@@ -611,13 +654,62 @@ class CudaBackend(ExecutionBackend):
             "--device-id",
             str(self.device_id),
         ]
-        out = run_isolated_subprocess(cmd, env=dict(os.environ), timeout_s=30.0, phase_file=phase_file)
-        if out["timed_out"] or out["returncode"] != 0:
-            raise RuntimeError(f"Silicon calibration failed: {out['stderr'][-500:]}")
-        cal = json.loads(out["stdout"].strip().splitlines()[-1])
+        caller_env = {
+            k: os.environ.get(k)
+            for k in (
+                "CUDA_DEVICE_MAX_CONNECTIONS",
+                "CUDA_LAUNCH_BLOCKING",
+                "CUDA_VISIBLE_DEVICES",
+                "CUDA_MPS_PIPE_DIRECTORY",
+            )
+        }
+        # Ensure calibration worker runs with multi-queue Hyper-Q enabled and non-blocking launches
+        # so host shell exports (e.g., CUDA_DEVICE_MAX_CONNECTIONS=1) cannot distort diagnostics.
+        cal_env = dict(os.environ)
+        cal_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "32"
+        cal_env.pop("CUDA_LAUNCH_BLOCKING", None)
+
+        out = run_isolated_subprocess(cmd, env=cal_env, timeout_s=30.0, phase_file=phase_file)
+        stdout = (out.get("stdout") or "").strip()
+        if out["timed_out"] or out["returncode"] != 0 or not stdout:
+            raise RuntimeError(_format_subprocess_failure("Silicon calibration failed", out))
+        try:
+            cal = json.loads(stdout.splitlines()[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                _format_subprocess_failure(f"Silicon calibration malformed JSON ({exc})", out)
+            ) from exc
+
+        cal["caller_env"] = caller_env
+        cal["profile_selected"] = self.gpu_profile.name
+        cal["profile_arch"] = self.gpu_profile.arch
+
+        # Detect architecture / SM-count mismatch between selected --gpu profile and real silicon
+        cc_str = str(cal.get("compute_capability", "0.0"))
+        try:
+            cc_major, cc_minor = (int(x) for x in cc_str.split(".", 1))
+        except Exception:
+            cc_major, cc_minor = 0, 0
+        actual_arch = f"sm_{cc_major}{cc_minor}" if cc_major > 0 else "unknown"
+        cal["detected_arch"] = actual_arch
+        if actual_arch != "unknown" and actual_arch != self.gpu_profile.arch:
+            recommended = (
+                "hopper_h20"
+                if (cc_major == 9 and int(cal.get("total_sms", 0)) == 78)
+                else ("hopper_h100" if cc_major == 9 else self.gpu_profile.name)
+            )
+            cal["profile_mismatch_warning"] = (
+                f"Selected profile '{self.gpu_profile.name}' targets {self.gpu_profile.arch} "
+                f"(total_sms={self.gpu_profile.total_sms}), but detected silicon is {actual_arch} "
+                f"(total_sms={cal.get('total_sms')}). Consider re-running with `--gpu {recommended}`."
+            )
+            cal["recommended_profile"] = recommended
 
         # Empirical probe #1: Does cudaDeviceSynchronize() block a Green Context resident kernel?
         if cal.get("supports_green_ctx"):
+            probe_side_sms = (
+                8 if cc_major >= 9 else max(2, int(self.gpu_profile.green_ctx_min_sms))
+            )
             probe_g = ConcurrencyGenome(
                 name="cal_green_ctx_sync_probe",
                 paradigm="P2_green_ctx",
@@ -627,7 +719,7 @@ class CudaBackend(ExecutionBackend):
                 side_stream_flags="non_blocking",
                 side_stream_priority="high",
                 sm_partition_mode="green_ctx_complementary",
-                green_ctx_side_sms=self.gpu_profile.green_ctx_min_sms,
+                green_ctx_side_sms=probe_side_sms,
                 hw_queue_isolation="green_ctx_queue",
                 sync_yield_hook=False,
                 sm_count_hook=True,
@@ -641,9 +733,21 @@ class CudaBackend(ExecutionBackend):
                 num_ticks=5,
                 timeout_s=2.5,
             )
-            res = self.run_torture_case(probe_g, probe_case)
-            cal["green_ctx_blocks_device_sync"] = 0 if res.passed else 1
-            cal["green_ctx_sync_probe_status"] = res.status
+            try:
+                res = self.run_torture_case(probe_g, probe_case)
+                if res.passed:
+                    cal["green_ctx_blocks_device_sync"] = 0
+                elif res.status == "DEADLOCK" and res.hang_phase == "DEVICE_SYNC_OR_CUDA_FREE":
+                    cal["green_ctx_blocks_device_sync"] = 1
+                else:
+                    cal["green_ctx_blocks_device_sync"] = -1
+                cal["green_ctx_sync_probe_status"] = res.status
+                cal["green_ctx_sync_probe_phase"] = res.hang_phase
+                cal["green_ctx_sync_probe_details"] = res.details
+            except Exception as exc:
+                cal["green_ctx_blocks_device_sync"] = -1
+                cal["green_ctx_sync_probe_status"] = "PROBE_ERROR"
+                cal["green_ctx_sync_probe_error"] = str(exc)
 
         cal["gpu_name"] = self.env["gpu_name"]
         cal["tag"] = "SILICON_CALIBRATED"

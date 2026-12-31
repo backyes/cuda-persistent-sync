@@ -12,6 +12,7 @@ import argparse
 import ctypes
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -39,9 +40,24 @@ class SiliconCalibrationOut(ctypes.Structure):
         ("cc_minor", ctypes.c_int32),
         ("supports_green_ctx", ctypes.c_int32),
         ("supports_stream_mem_ops", ctypes.c_int32),
+        ("supports_coop_launch", ctypes.c_int32),
         ("green_ctx_blocks_device_sync", ctypes.c_int32),
+        ("rtt_mode", ctypes.c_int32),
+        ("coop_sm0", ctypes.c_int32),
+        ("coop_sm1", ctypes.c_int32),
+        ("cross_stream_concurrent", ctypes.c_int32),
+        ("step_status_host_launch", ctypes.c_int32),
+        ("step_status_coop_rtt", ctypes.c_int32),
+        ("step_status_intra_cta_rtt", ctypes.c_int32),
+        ("step_status_cross_stream", ctypes.c_int32),
+        ("step_status_stream_mem_ops", ctypes.c_int32),
+        ("step_status_cdp_tail", ctypes.c_int32),
+        ("step_status_yield_drain", ctypes.c_int32),
         ("host_launch_overhead_us", ctypes.c_double),
         ("hbm_sync_rtt_us", ctypes.c_double),
+        ("coop_2sm_rtt_us", ctypes.c_double),
+        ("intra_cta_rtt_us", ctypes.c_double),
+        ("cross_stream_rtt_us", ctypes.c_double),
         ("hw_write_value_us", ctypes.c_double),
         ("hw_wait_value_us", ctypes.c_double),
         ("cdp_tail_gap_us", ctypes.c_double),
@@ -96,6 +112,19 @@ def load_torture_lib(path: str) -> ctypes.CDLL:
     lib.torture_run_cuda_graph_replays.restype = ctypes.c_int
     lib.torture_calibrate_silicon.argtypes = [ctypes.c_int, ctypes.POINTER(SiliconCalibrationOut)]
     lib.torture_calibrate_silicon.restype = ctypes.c_int
+    for cal_fn in (
+        "torture_cal_device_info",
+        "torture_cal_host_launch",
+        "torture_cal_coop_2sm_rtt",
+        "torture_cal_intra_cta_rtt",
+        "torture_cal_cross_stream_probe",
+        "torture_cal_stream_mem_ops",
+        "torture_cal_cdp_tail",
+        "torture_cal_yield_drain",
+    ):
+        fn = getattr(lib, cal_fn)
+        fn.argtypes = [ctypes.c_int, ctypes.POINTER(SiliconCalibrationOut)]
+        fn.restype = ctypes.c_int
     return lib
 
 
@@ -371,23 +400,80 @@ def run_perf_mode(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def run_calibrate_mode(args: argparse.Namespace) -> Dict[str, Any]:
+    phase_file = Path(args.phase_file)
     tlib = load_torture_lib(args.torture_so)
     out = SiliconCalibrationOut()
-    rc = tlib.torture_calibrate_silicon(args.device_id, ctypes.byref(out))
-    if rc != 0:
-        raise RuntimeError(f"torture_calibrate_silicon failed with rc={rc}")
+    dev = args.device_id
+
+    env_diag = {
+        k: os.environ.get(k)
+        for k in (
+            "CUDA_DEVICE_MAX_CONNECTIONS",
+            "CUDA_LAUNCH_BLOCKING",
+            "CUDA_VISIBLE_DEVICES",
+            "CUDA_MPS_PIPE_DIRECTORY",
+        )
+    }
+
+    steps = [
+        ("CAL_INFO", tlib.torture_cal_device_info, True),
+        ("CAL_HOST_LAUNCH", tlib.torture_cal_host_launch, True),
+        ("CAL_COOP_2SM_RTT", tlib.torture_cal_coop_2sm_rtt, False),
+        ("CAL_INTRA_CTA_RTT", tlib.torture_cal_intra_cta_rtt, False),
+        ("CAL_CROSS_STREAM_PROBE", tlib.torture_cal_cross_stream_probe, False),
+        ("CAL_STREAM_MEM_OPS", tlib.torture_cal_stream_mem_ops, False),
+        ("CAL_CDP_TAIL", tlib.torture_cal_cdp_tail, False),
+        ("CAL_YIELD_DRAIN", tlib.torture_cal_yield_drain, False),
+    ]
+
+    for phase_name, fn, fatal in steps:
+        mark_phase(phase_file, phase_name)
+        print(f"[CAL] starting {phase_name} (device={dev})", file=sys.stderr, flush=True)
+        rc = int(fn(dev, ctypes.byref(out)))
+        print(f"[CAL] finished {phase_name} rc={rc}", file=sys.stderr, flush=True)
+        if fatal and rc != 0:
+            raise RuntimeError(f"Calibration fatal step {phase_name} failed with rc={rc}")
+
+    mark_phase(phase_file, "CAL_DONE")
+    if out.rtt_mode == 0:
+        raise RuntimeError(
+            "Both CAL_COOP_2SM_RTT and CAL_INTRA_CTA_RTT failed "
+            f"(coop_rc={out.step_status_coop_rtt}, intra_cta_rc={out.step_status_intra_cta_rtt})"
+        )
+
+    rtt_mode_name = {1: "coop_2sm", 2: "intra_cta_2warp"}.get(int(out.rtt_mode), "failed")
+    cross_stream_flag: Any = (
+        None if int(out.cross_stream_concurrent) < 0 else bool(out.cross_stream_concurrent)
+    )
     return {
         "total_sms": int(out.total_sms),
         "compute_capability": f"{out.cc_major}.{out.cc_minor}",
         "supports_green_ctx": bool(out.supports_green_ctx),
         "supports_stream_mem_ops": bool(out.supports_stream_mem_ops),
+        "supports_coop_launch": bool(out.supports_coop_launch),
         "green_ctx_blocks_device_sync": int(out.green_ctx_blocks_device_sync),
+        "rtt_mode": rtt_mode_name,
+        "coop_sm_ids": [int(out.coop_sm0), int(out.coop_sm1)],
         "host_launch_overhead_us": round(float(out.host_launch_overhead_us), 3),
         "hbm_sync_rtt_us": round(float(out.hbm_sync_rtt_us), 3),
+        "coop_2sm_rtt_us": round(float(out.coop_2sm_rtt_us), 3),
+        "intra_cta_rtt_us": round(float(out.intra_cta_rtt_us), 3),
+        "cross_stream_concurrent": cross_stream_flag,
+        "cross_stream_rtt_us": round(float(out.cross_stream_rtt_us), 3),
         "hw_write_value_us": round(float(out.hw_write_value_us), 3),
         "hw_wait_value_us": round(float(out.hw_wait_value_us), 3),
         "cdp_tail_gap_us": round(float(out.cdp_tail_gap_us), 3),
         "sync_yield_drain_us": round(float(out.sync_yield_drain_us), 3),
+        "step_statuses": {
+            "host_launch": int(out.step_status_host_launch),
+            "coop_2sm_rtt": int(out.step_status_coop_rtt),
+            "intra_cta_rtt": int(out.step_status_intra_cta_rtt),
+            "cross_stream_probe": int(out.step_status_cross_stream),
+            "stream_mem_ops": int(out.step_status_stream_mem_ops),
+            "cdp_tail": int(out.step_status_cdp_tail),
+            "yield_drain": int(out.step_status_yield_drain),
+        },
+        "worker_env": env_diag,
     }
 
 
