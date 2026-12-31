@@ -12,3 +12,4 @@ dist/
 .torch_extensions/
 .vscode/
 .idea/
+outputs/
